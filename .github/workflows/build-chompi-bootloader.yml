@@ -1,0 +1,44 @@
+name: Build CHOMPI bootloader v6.4
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'firmware/chompi-bootloader-v6.4-beta/**'
+      - '.github/workflows/build-chompi-bootloader.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      BOOT_DIR: firmware/chompi-bootloader-v6.4-beta
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Arm GNU Toolchain 13.3.rel1
+        run: |
+          curl -fsSL -o tc.tar.xz \
+            https://developer.arm.com/-/media/Files/downloads/gnu/13.3.rel1/binrel/arm-gnu-toolchain-13.3.rel1-x86_64-arm-none-eabi.tar.xz
+          mkdir -p "$HOME/tc"
+          tar -xf tc.tar.xz -C "$HOME/tc" --strip-components=1
+          "$HOME/tc/bin/arm-none-eabi-gcc" --version
+
+      - name: Build the bootloader
+        run: |
+          cd "$BOOT_DIR"
+          chmod +x build-bootloader.sh
+          CHOMPI_TOOLCHAIN_BIN="$HOME/tc/bin" ./build-bootloader.sh
+
+      - name: Check it matches the release
+        run: |
+          BIN="$BOOT_DIR/bootloader/build/chompi_bootloader_v6_4.bin"
+          HASH=$(md5sum "$BIN" | cut -d' ' -f1)
+          echo "md5: $HASH"
+          if [ "$HASH" != "580b187fec405849fb401eb699281e4c" ]; then
+            echo "::warning::Does not match the released v6.4 beta. Don't flash it if you didn't change the source."
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chompi_bootloader_v6_4
+          path: firmware/chompi-bootloader-v6.4-beta/bootloader/build/chompi_bootloader_v6_4.bin
