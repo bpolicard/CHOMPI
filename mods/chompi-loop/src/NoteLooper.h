@@ -1,22 +1,23 @@
 /** NoteLooper
- *  Connects LoopCore (the looper logic) to CHOMPI: the sample engines, MIDI out,
- *  the shared clock timeline, options.json, and the CHOMPI / Loop / Play key gestures.
+ *  Connects the looper logic to CHOMPI: the sample engines, MIDI out, the shared
+ *  clock timeline, options.json, and the CHOMPI / Loop / Play key gestures.
+ *
+ *  Each engine has its own loop (a LoopCore each): its own length, overdub, undo
+ *  and dormant bars. The CHOMPI / Loop gestures and the step view act on the engine
+ *  the UI is on. Play (and MIDI Start / Stop) drives both, and when one loop starts
+ *  by itself (its first note) the other starts with it, so their downbeats line up.
  *
  *  Plain notes you play (keyboard or MIDI in, with no arpeggiator involved) are
  *  sounded by the looper rather than sent straight to the engines, so that with
- *  live quantize they can wait for the next grid line. They still reach the engines
- *  in the same audio block as before when they don't have to wait.
+ *  live quantize they can wait for the next grid line.
  *
- *  It also holds the Chroma key transpose (the pitch knob, in fourths and fifths)
- *  and maps every Chroma note to the key that plays that pitch at the current
- *  transpose, so the key LEDs follow the pitches as you transpose. Slice works the
- *  same way with its slot window: a looped note lights the key that plays its
- *  slice now (U5).
+ *  It also holds the Chroma key transpose and the Slice slot window, and maps every
+ *  note to the key that plays it now, so the key LEDs follow the pitches / slices.
  *
  *  And it runs the step view: Play + Loop held for a second switches the keys from
- *  playing notes to showing and editing the loop. The 15 white keys are a window
- *  of 15 steps of the current grid; the end black keys slide the window and can
- *  append dormant bars past the loop's end (U5).
+ *  playing notes to showing and editing the current engine's loop. The 15 white keys
+ *  are a window of 15 steps of the current grid; the end black keys slide the window
+ *  and can append dormant bars past the loop's end.
  *
  *  Threading: two contexts talk to the looper.
  *   - Main loop (UI pages): Queue...() calls and the Set...() / ...Grid() setters.
@@ -43,8 +44,8 @@ namespace looper_ui
 static const int8_t kKeyOrder[25]
     = {15, 7, 8, 12, 9, 10, 13, 11, 14, 16, 21, 17, 18, 22, 19, 23, 20, 24, 29, 25, 30, 26, 31, 27, 28};
 
-/** U5: the 15 white keys left to right (white key i plays slice i + the slot
- *  window in Slice), and the 10 black keys left to right. */
+/** The 15 white keys left to right (white key i plays slice i + the slot window in
+ *  Slice), and the 10 black keys left to right. */
 static const int8_t kWhiteKeys[15] = {15, 8, 9, 10, 11, 16, 17, 18, 19, 20, 24, 25, 26, 27, 28};
 static const int8_t kBlackKeys[10] = {7, 12, 13, 14, 21, 22, 23, 29, 30, 31};
 static const int8_t kBlackFirst    = 7;  // leftmost black key: back
@@ -58,7 +59,7 @@ static inline bool IsBlackKey(int id)
     return false;
 }
 
-/** U5: index of a white key (0-14), or -1. */
+/** Index of a white key (0-14), or -1. */
 static inline int WhiteIndex(int id)
 {
     for(int i = 0; i < 15; i++)
@@ -75,7 +76,7 @@ struct LooperInput
         NOTE_ON,
         NOTE_OFF,
         STEP_EDIT,
-        STEP_NAV, // U5
+        STEP_NAV,
     };
     Type    type;
     uint8_t engine;
@@ -94,13 +95,13 @@ class NoteLooper : public looper::Output
     static constexpr uint32_t kClearHoldMs    = 1000; // shift + hold Loop
     static constexpr uint32_t kViewHoldMs     = 1000; // Play + Loop: step view
     static constexpr uint32_t kGridShowMs     = 1500; // grid display after a change
-    static constexpr uint32_t kNavHoldMs      = 1500; // U5: no playhead-follow after a nav press
-    static constexpr int      kViewSteps      = 15;   // U5: the white keys
+    static constexpr uint32_t kNavHoldMs      = 1500; // no playhead-follow after a nav press
+    static constexpr int      kViewSteps      = 15;   // the white keys
     static constexpr int      kFirstKey       = 7;    // Hardware::SwId range of the 25 keys
     static constexpr int      kLastKey        = 31;
-    static constexpr int      kNumKeyIds      = 40;   // U5: engine voice / key ids with an LED
+    static constexpr int      kNumKeyIds      = 40;   // engine voice / key ids with an LED
 
-    /** U5: what the end black keys will do, for their LEDs. */
+    /** What the end black keys will do, for their LEDs. */
     enum class Nav : uint8_t
     {
         OFF,    // nothing there
@@ -122,14 +123,18 @@ class NoteLooper : public looper::Output
         midi_ch_[1]   = options->midi_ch_out_slice;
         transport_out_ = options->transport_type == 0 || options->transport_type == 1;
 
-        core_.Init(this);
-        core_.SetStrength(options->loop_quantize_strength);
-        core_.SetLiveQuantize(options->loop_live_quantize);
         grid_home_       = GridIndexFromNotes(options->loop_quantize_grid);
         grid_offset_     = 0;
         grid_changed_ms_ = 0;
         grid_shown_      = false;
-        core_.SetRecordGrid(ActiveGridIndex());
+        for(auto &c : core_)
+        {
+            c.Init(this);
+            c.SetStrength(options->loop_quantize_strength);
+            c.SetLiveQuantize(options->loop_live_quantize);
+            c.SetRecordGrid(ActiveGridIndex());
+        }
+        was_running_[0] = was_running_[1] = false;
 
         chompi_down_ = chompi_candidate_ = chompi_other_ = false;
         loop_down_ = loop_shift_ = loop_clear_fired_ = false;
@@ -139,6 +144,7 @@ class NoteLooper : public looper::Output
         swallowed_         = 0;
         view_tick_         = 0;
         view_start_        = 0;
+        view_core_         = 0;
         view_mask_         = 0;
         view_play_         = -1;
         view_active_steps_ = 0;
@@ -202,15 +208,15 @@ class NoteLooper : public looper::Output
         input_fifo_.PushBack(in);
     }
 
-    /** U5: step view: slide the window (+1 forward, -1 back). */
+    /** Step view: slide the window (+1 forward, -1 back). */
     void QueueStepNav(int dir)
     {
         LooperInput in{LooperInput::Type::STEP_NAV, 0, 0, 0, 0, static_cast<int8_t>(dir > 0 ? 1 : -1), false};
         input_fifo_.PushBack(in);
     }
 
-    /** U5: the Slice slot window (0 or 1): key i plays slice i + offset. A looped
-     *  note lights the key that plays its slice at the current window. */
+    /** The Slice slot window (0 or 1): key i plays slice i + offset. A looped note
+     *  lights the key that plays its slice at the current window. */
     void SetSliceOffset(int off) { slice_offset_ = off > 0 ? 1 : 0; }
 
     /** Press + turn the tempo knob: scroll through every grid
@@ -253,8 +259,8 @@ class NoteLooper : public looper::Output
     }
 
     /** Where we are within the bar (0 .. kUnitsPerBar - 1), for the tempo and grid
-     *  LEDs. Follows the loop when there is one, otherwise the clock since it was
-     *  started. Updated once per audio block. */
+     *  LEDs. Follows the current engine's loop, then the other engine's, then the
+     *  clock since it was started. Updated once per audio block. */
     int32_t BarPhaseUnits() const { return bar_phase_; }
 
     // ------------- Chroma key transpose (main loop) -------------
@@ -302,12 +308,14 @@ class NoteLooper : public looper::Output
 
     // ------------- step view (main loop reads, audio callback writes) -------------
     //
-    // U5: the 15 white keys show 15 consecutive steps of the current quantize grid
-    // (1/16 when the grid is off), starting at view_start_. The end black keys slide
-    // the window: by the hidden part of the current bar (green), to the next or
-    // previous bar (purple), or past the loop's end into new dormant bars (red).
+    // The 15 white keys show 15 consecutive steps of the current quantize grid
+    // (1/16 when the grid is off) of the current engine's loop, starting at
+    // view_start_. The end black keys slide the window: by the hidden part of the
+    // current bar (green), to the next or previous bar (purple), or past the loop's
+    // end into new dormant bars (red).
 
-    /** Which engine the step view shows (the UI's current engine). */
+    /** Which engine the UI is on: the gestures, the step view and the Loop LED
+     *  follow it. */
     void SetViewEngine(uint8_t engine) { view_engine_ = engine > 1 ? 1 : engine; }
 
     bool InStepView() const { return step_view_; }
@@ -344,24 +352,29 @@ class NoteLooper : public looper::Output
 
     // ------------- audio callback side -------------
 
-    /** A MIDI note in. sound: the looper sounds it (and stops it on the note-off);
-     *  otherwise it's only recorded (something else is sounding it). */
+    /** A MIDI note in, for the engine it's played on. sound: the looper sounds it
+     *  (and stops it on the note-off); otherwise it's only recorded. */
     void MidiNoteOn(uint8_t engine, int key, float nn, uint8_t note, bool sound)
     {
         if(initialized_)
-            core_.NoteOn(engine,
-                         static_cast<int8_t>(key),
-                         static_cast<int8_t>(nn),
-                         note,
-                         true,
-                         sound);
+            core_[engine > 1 ? 1 : engine].NoteOn(engine,
+                                                  static_cast<int8_t>(key),
+                                                  static_cast<int8_t>(nn),
+                                                  note,
+                                                  true,
+                                                  sound);
     }
 
     /** A MIDI note off. Returns true if the looper is sounding that note and stops
-     *  it itself; false if the caller should stop it. */
+     *  it itself; false if the caller should stop it. Goes to both loops: the note
+     *  may have started on the engine you were on before. */
     bool MidiNoteOff(int key)
     {
-        return initialized_ && core_.NoteOff(static_cast<int8_t>(key));
+        if(!initialized_)
+            return false;
+        const bool a = core_[0].NoteOff(static_cast<int8_t>(key));
+        const bool b = core_[1].NoteOff(static_cast<int8_t>(key));
+        return a || b;
     }
 
     /** External MIDI Start / Stop (only called when following MIDI transport). */
@@ -369,16 +382,22 @@ class NoteLooper : public looper::Output
     {
         if(!initialized_)
             return;
-        // The downbeat is the first clock tick after Start: hold the loop's
-        // position back by the time remaining until that tick.
+        // The downbeat is the first clock tick after Start: hold the loops' positions
+        // back by the time remaining until that tick.
         const uint32_t units = cm_->getTimelineUnits();
         const uint32_t into  = units % kTimelineUnitsPerTick;
-        core_.Start(-static_cast<int32_t>(kTimelineUnitsPerTick - into));
+        const int32_t  pos   = -static_cast<int32_t>(kTimelineUnitsPerTick - into);
+        core_[0].Start(pos);
+        core_[1].Start(pos);
+        RememberRunning();
     }
     void ExternalStop()
     {
-        if(initialized_)
-            core_.Stop();
+        if(!initialized_)
+            return;
+        core_[0].Stop();
+        core_[1].Stop();
+        RememberRunning();
     }
 
     /** CHOMPI key edge.
@@ -404,7 +423,7 @@ class NoteLooper : public looper::Output
             if(chompi_candidate_ && !chompi_other_
                && daisy::System::GetNow() - chompi_press_ms_ < kTapMaxMs)
             {
-                core_.ChompiTap(chompi_press_pos_);
+                Core().ChompiTap(chompi_press_pos_);
             }
             chompi_candidate_ = false;
         }
@@ -420,7 +439,7 @@ class NoteLooper : public looper::Output
             loop_down_ = true;
             if(chompi_down_ && chompi_shift_)
             {
-                // shift + Loop: undo (tap) or clear (hold)
+                // shift + Loop: undo (tap) or clear (hold), on the current engine's loop
                 chompi_other_     = true;
                 loop_shift_       = true;
                 loop_clear_fired_ = false;
@@ -435,8 +454,8 @@ class NoteLooper : public looper::Output
             view_armed_ = false;
             if(loop_shift_ && !loop_clear_fired_)
             {
-                core_.Undo();
-                view_tick_ = 0; // U5: show the result right away
+                Core().Undo();
+                view_tick_ = 0; // show the result right away
             }
             loop_shift_ = false;
         }
@@ -507,9 +526,14 @@ class NoteLooper : public looper::Output
         const bool     sync     = cm_->getClockMode() == SYNC;
         const uint32_t timeline = cm_->getTimelineUnits();
         const uint32_t now_ms   = daisy::System::GetNow();
-        core_.SetSyncInfo(sync, cm_->getBeatPhaseUnits());
-        core_.SetRecordGrid(ActiveGridIndex());
-        core_.Process(timeline, daisy::System::GetUs());
+        const uint32_t now_us   = daisy::System::GetUs();
+        const int32_t  beat_ph  = cm_->getBeatPhaseUnits();
+        for(auto &c : core_)
+        {
+            c.SetSyncInfo(sync, beat_ph);
+            c.SetRecordGrid(ActiveGridIndex());
+            c.Process(timeline, now_us);
+        }
 
         while(!input_fifo_.IsEmpty())
         {
@@ -517,16 +541,26 @@ class NoteLooper : public looper::Output
             switch(in.type)
             {
                 case LooperInput::Type::NOTE_ON:
-                    core_.NoteOn(in.engine, in.key, in.nn, in.note, false, in.sound);
+                    core_[in.engine & 1].NoteOn(in.engine, in.key, in.nn, in.note, false, in.sound);
                     break;
-                case LooperInput::Type::NOTE_OFF: core_.NoteOff(in.key); break;
+                case LooperInput::Type::NOTE_OFF:
+                    // to both loops: the key may have started on the other engine
+                    core_[0].NoteOff(in.key);
+                    core_[1].NoteOff(in.key);
+                    break;
                 case LooperInput::Type::STEP_EDIT: StepEdit(in); break;
                 case LooperInput::Type::STEP_NAV: StepNav(in.step, now_ms); break;
             }
         }
 
+        // One loop started by itself (its first note, or a step-view edit with the
+        // transport stopped): start the other with it so their downbeats line up.
+        SyncTransport();
+
         // first note in free-clock mode: realign the clock's beat to it
-        if(core_.ConsumeClockResetRequest())
+        bool reset = core_[0].ConsumeClockResetRequest();
+        reset      = core_[1].ConsumeClockResetRequest() || reset;
+        if(reset)
         {
             cm_->setNow(0);
             cm_->setNow(1);
@@ -534,13 +568,17 @@ class NoteLooper : public looper::Output
             clock_origin_units_ = timeline;
         }
 
-        // bar phase for the LEDs: the loop's position, or the clock since it started
+        // bar phase for the LEDs: the current engine's loop, the other one's, or the
+        // clock since it started
         {
-            const looper::State st = core_.GetState();
+            const looper::LoopCore *src = nullptr;
+            if(HasPlayhead(Core()))
+                src = &Core();
+            else if(HasPlayhead(Other()))
+                src = &Other();
             int32_t p;
-            if(st == looper::State::RECORDING || st == looper::State::PLAYING
-               || st == looper::State::OVERDUB)
-                p = core_.GetPosition();
+            if(src)
+                p = src->GetPosition();
             else
                 p = static_cast<int32_t>(
                     timeline - (sync ? cm_->getSongOriginUnits() : clock_origin_units_));
@@ -563,24 +601,29 @@ class NoteLooper : public looper::Output
             view_tick_++;
         }
 
-        // shift + hold Loop: clear
+        // shift + hold Loop: clear the current engine's loop
         if(loop_shift_ && loop_down_ && !loop_clear_fired_
            && now_ms - loop_press_ms_ >= kClearHoldMs)
         {
-            core_.Clear();
+            Core().Clear();
             loop_clear_fired_ = true;
         }
     }
 
     // ------------- state for LEDs etc. -------------
 
-    bool          IsRunning() const { return initialized_ && core_.IsRunning(); }
-    looper::State GetState() const { return core_.GetState(); }
-    bool          HasLoop() const { return core_.HasLoop(); }
-    bool          IsFull() const { return core_.IsFull(); }
+    /** The transport: either loop running. */
+    bool IsRunning() const
+    {
+        return initialized_ && (core_[0].IsRunning() || core_[1].IsRunning());
+    }
+    /** The current engine's loop. */
+    looper::State GetState() const { return Core().GetState(); }
+    bool          HasLoop() const { return Core().HasLoop(); }
+    bool          IsFull() const { return Core().IsFull(); }
 
-    /** U5: grid of the looped note last started on an engine voice / key id
-     *  (0-39), or -1 if that key was last played by hand. For the key LEDs. */
+    /** Grid of the looped note last started on an engine voice / key id (0-39), or
+     *  -1 if that key was last played by hand. For the key LEDs. */
     int KeyGrid(int key) const { return key >= 0 && key < kNumKeyIds ? key_grid_[key] : -1; }
 
     // ------------- looper::Output -------------
@@ -595,7 +638,7 @@ class NoteLooper : public looper::Output
                                                         127.f,
                                                         KeyRequest::Source::SEQUENCER));
         if(v >= 0 && v < kNumKeyIds)
-            key_grid_[v] = static_cast<int8_t>(e.grid); // U5
+            key_grid_[v] = static_cast<int8_t>(e.grid);
         if(!(e.flags & looper::kFlagFromMidi))
             hw_->queueMidiNote(midi_ch_[eng], e.note, 127, NoteOn);
     }
@@ -625,7 +668,7 @@ class NoteLooper : public looper::Output
                                                         127.f,
                                                         KeyRequest::Source::USER));
         if(v >= 0 && v < kNumKeyIds)
-            key_grid_[v] = -1; // U5: played by hand: white
+            key_grid_[v] = -1; // played by hand: white
         if(!(e.flags & looper::kFlagFromMidi))
             hw_->queueMidiNote(midi_ch_[eng], e.note, 127, NoteOn);
     }
@@ -646,6 +689,44 @@ class NoteLooper : public looper::Output
     static constexpr int kLowestKeyNote  = 48; // MIDI note of key 1 (C3) in Chroma
     static constexpr int kHighestKeyNote = 72; // MIDI note of key 15 (C5)
 
+    /** The current engine's loop, and the other one. */
+    looper::LoopCore       &Core() { return core_[view_engine_ & 1]; }
+    const looper::LoopCore &Core() const { return core_[view_engine_ & 1]; }
+    looper::LoopCore       &Other() { return core_[(view_engine_ & 1) ^ 1]; }
+    const looper::LoopCore &Other() const { return core_[(view_engine_ & 1) ^ 1]; }
+
+    static bool HasPlayhead(const looper::LoopCore &c)
+    {
+        const looper::State st = c.GetState();
+        return st == looper::State::RECORDING || st == looper::State::PLAYING
+               || st == looper::State::OVERDUB;
+    }
+
+    void RememberRunning()
+    {
+        was_running_[0] = core_[0].IsRunning();
+        was_running_[1] = core_[1].IsRunning();
+    }
+
+    /** If one loop has just started by itself while the other is stopped, start the
+     *  other too, from its top, at the same moment. (A loop's own start is beat 1,
+     *  so the downbeats line up; with MIDI clock, a first note played late lines up
+     *  to within that lateness.) */
+    void SyncTransport()
+    {
+        for(int i = 0; i < 2; i++)
+        {
+            looper::LoopCore &a = core_[i];
+            looper::LoopCore &b = core_[i ^ 1];
+            if(a.IsRunning() && !was_running_[i] && !b.IsRunning())
+            {
+                const int32_t p = a.GetPosition();
+                b.Start(p < 0 ? p : 0);
+            }
+        }
+        RememberRunning();
+    }
+
     /** Transpose in semitones for a knob step: fifths and fourths, two steps an octave. */
     static int SemisForStep(int step)
     {
@@ -664,8 +745,8 @@ class NoteLooper : public looper::Output
 
     /** The engine voice for a note: the key that plays it right now, so that key's
      *  LED lights. Chroma: the key that plays this pitch at the current transpose.
-     *  Slice (U5): the key that plays this slice at the current slot window. A
-     *  pitch / slice no key reaches right now gets a voice id of its own (no LED). */
+     *  Slice: the key that plays this slice at the current slot window. A pitch /
+     *  slice no key reaches right now gets a voice id of its own (no LED). */
     int VoiceForNote(uint8_t engine, int8_t key, int8_t nn, uint8_t note) const
     {
         if(engine != 0)
@@ -726,13 +807,21 @@ class NoteLooper : public looper::Output
         grid_shown_      = true;
     }
 
+    /** Play: start or stop both loops together. */
     void TogglePlay()
     {
-        const bool start = !core_.IsRunning();
+        const bool start = !IsRunning();
         if(start)
-            core_.Start();
+        {
+            core_[0].Start();
+            core_[1].Start();
+        }
         else
-            core_.Stop();
+        {
+            core_[0].Stop();
+            core_[1].Stop();
+        }
+        RememberRunning();
 
         if(cm_->getClockMode() == FREE)
         {
@@ -773,35 +862,39 @@ class NoteLooper : public looper::Output
             selected_     = sel;
             view_tick_    = 0;
             nav_ms_       = 0;
+            view_core_    = view_engine_ & 1;
             view_start_   = FollowStart(PlayheadUnits());
             play_in_view_ = false;
         }
         else
         {
-            core_.TrimDormantBars(0); // U5: leaving the view drops dormant bars
+            // leaving the view drops dormant bars
+            core_[0].TrimDormantBars(0);
+            core_[1].TrimDormantBars(0);
         }
     }
 
     /** Steps per bar at the view grid. */
     int32_t StepsPerBar() const { return looper::kUnitsPerBar / ViewGridUnits(); }
 
-    /** U5: bars a new loop needs to fill the 15-key window. */
+    /** Bars a new loop needs to fill the 15-key window. */
     int32_t SeedBars() const
     {
         const int32_t spb = StepsPerBar();
         return (kViewSteps + spb - 1) / spb;
     }
 
-    /** How far the step view may reach: the loop plus its dormant bars, the bars
-     *  recorded so far on a first pass, or enough empty bars to fill the window
-     *  when there's no loop yet. */
+    /** How far the step view may reach in the current engine's loop: its length plus
+     *  its dormant bars, the bars recorded so far on a first pass, or enough empty
+     *  bars to fill the window when there's no loop yet. */
     int32_t EditLimit() const
     {
-        if(core_.GetLength() > 0)
-            return core_.EditLength();
-        if(core_.GetState() == looper::State::RECORDING)
+        const looper::LoopCore &c = Core();
+        if(c.GetLength() > 0)
+            return c.EditLength();
+        if(c.GetState() == looper::State::RECORDING)
         {
-            int32_t p = core_.GetPosition();
+            int32_t p = c.GetPosition();
             if(p < 0)
                 p = 0;
             return (p / looper::kUnitsPerBar + 1) * looper::kUnitsPerBar;
@@ -809,14 +902,12 @@ class NoteLooper : public looper::Output
         return SeedBars() * looper::kUnitsPerBar;
     }
 
-    /** Where the playhead is for the view: the loop's position, or the clock's bar
-     *  phase when there's no loop yet. */
+    /** Where the playhead is for the view: the current engine's loop position, or
+     *  the bar phase when it has no loop yet. */
     int32_t PlayheadUnits() const
     {
-        const looper::State st = core_.GetState();
-        const bool has = st == looper::State::RECORDING || st == looper::State::PLAYING
-                         || st == looper::State::OVERDUB;
-        int32_t pos = has ? core_.GetPosition() : (core_.IsRunning() ? bar_phase_ : 0);
+        const looper::LoopCore &c = Core();
+        int32_t pos = HasPlayhead(c) ? c.GetPosition() : (IsRunning() ? bar_phase_ : 0);
         return pos < 0 ? 0 : pos;
     }
 
@@ -846,9 +937,10 @@ class NoteLooper : public looper::Output
         return s - (s % g);
     }
 
-    /** U5: what the end keys would do from the current window. */
+    /** What the end keys would do from the current window. */
     void UpdateNav()
     {
+        const looper::LoopCore &c = Core();
         const int32_t g     = ViewGridUnits();
         const int32_t w     = kViewSteps * g;
         const int32_t bar   = looper::kUnitsPerBar;
@@ -857,7 +949,7 @@ class NoteLooper : public looper::Output
 
         if(end >= limit)
         {
-            const bool can_add = core_.GetLength() > 0 && core_.GetState() != looper::State::RECORDING
+            const bool can_add = c.GetLength() > 0 && c.GetState() != looper::State::RECORDING
                                  && limit / bar < looper::kMaxBars;
             nav_fwd_ = can_add ? Nav::ADD : Nav::OFF;
         }
@@ -876,7 +968,7 @@ class NoteLooper : public looper::Output
         }
     }
 
-    /** U5: a forward / back press (audio callback). */
+    /** A forward / back press (audio callback). */
     void StepNav(int dir, uint32_t now_ms)
     {
         if(!step_view_)
@@ -900,11 +992,11 @@ class NoteLooper : public looper::Output
                 case Nav::PAGE: view_start_ = ((end - 1) / bar + 1) * bar; break;
                 case Nav::ADD:
                 {
-                    // U5: enough dormant bars to fill the window, like seeding a new loop
+                    // enough dormant bars to fill the window, like seeding a new loop
                     const int32_t old_limit = EditLimit();
                     int32_t       added     = 0;
                     for(int32_t i = 0; i < SeedBars(); i++)
-                        if(core_.AppendDormantBar())
+                        if(Core().AppendDormantBar())
                             added++;
                     if(added > 0)
                         view_start_ = old_limit; // the first new bar's start
@@ -936,39 +1028,50 @@ class NoteLooper : public looper::Output
         view_tick_    = 0; // redraw now
     }
 
-    /** U5: dormant bars the window no longer reaches are dropped. */
+    /** Dormant bars the window no longer reaches are dropped. */
     void TrimDormantToView()
     {
-        const int32_t len = core_.GetLength();
-        if(len <= 0 || core_.GetDormantBars() == 0)
+        looper::LoopCore &c   = Core();
+        const int32_t     len = c.GetLength();
+        if(len <= 0 || c.GetDormantBars() == 0)
             return;
         const int32_t end = view_start_ + kViewSteps * ViewGridUnits();
         int32_t keep = 0;
         if(end > len)
             keep = (end - 1) / looper::kUnitsPerBar + 1 - len / looper::kUnitsPerBar;
-        core_.TrimDormantBars(keep);
+        c.TrimDormantBars(keep);
     }
 
     void UpdateStepView(uint32_t now_ms)
     {
-        const int32_t g     = ViewGridUnits();
-        const int32_t w     = kViewSteps * g;
-        const looper::State st = core_.GetState();
-        const bool has = st == looper::State::RECORDING || st == looper::State::PLAYING
-                         || st == looper::State::OVERDUB;
+        // the engine changed: drop the old loop's dormant bars, show the new one's
+        // playhead
+        if(view_core_ != (view_engine_ & 1))
+        {
+            core_[view_core_].TrimDormantBars(0);
+            view_core_    = view_engine_ & 1;
+            nav_ms_       = 0;
+            view_start_   = FollowStart(PlayheadUnits());
+            play_in_view_ = false;
+        }
+
+        const looper::LoopCore &c = Core();
+        const int32_t g   = ViewGridUnits();
+        const int32_t w   = kViewSteps * g;
+        const bool    has = HasPlayhead(c);
         const int32_t pos = PlayheadUnits();
 
         view_start_ = ClampStart(view_start_);
 
         // follow the playhead when it runs off the window, unless you've just navigated
-        const bool in_view = core_.IsRunning() && pos >= view_start_ && pos < view_start_ + w;
-        if(core_.IsRunning() && !in_view && play_in_view_ && now_ms - nav_ms_ >= kNavHoldMs)
+        const bool in_view = IsRunning() && pos >= view_start_ && pos < view_start_ + w;
+        if(IsRunning() && !in_view && play_in_view_ && now_ms - nav_ms_ >= kNavHoldMs)
         {
             view_start_ = FollowStart(pos);
             TrimDormantToView();
             view_start_ = ClampStart(view_start_);
         }
-        play_in_view_ = core_.IsRunning() && pos >= view_start_ && pos < view_start_ + w;
+        play_in_view_ = IsRunning() && pos >= view_start_ && pos < view_start_ + w;
 
         const int32_t limit = EditLimit();
         int n               = static_cast<int>((limit - view_start_) / g);
@@ -978,7 +1081,7 @@ class NoteLooper : public looper::Output
         for(int i = 0; i < kViewSteps; i++)
         {
             const int32_t from = view_start_ + i * g;
-            const int grid = has ? core_.StepGrid(view_engine_, from, from + g) : -1;
+            const int grid = has ? c.StepGrid(view_engine_ & 1, from, from + g) : -1;
             view_grid_[i]  = static_cast<int8_t>(grid);
             if(grid >= 0)
                 mask |= 1u << i;
@@ -989,26 +1092,28 @@ class NoteLooper : public looper::Output
         UpdateNav();
     }
 
-    /** One step of a step press (several for a chord, first = the first). */
+    /** One step of a step press (several for a chord, first = the first), in the
+     *  loop of the engine the note belongs to. */
     void StepEdit(const LooperInput &in)
     {
-        const int32_t g    = ViewGridUnits();
-        const int32_t from = view_start_ + static_cast<int32_t>(in.step) * g;
+        looper::LoopCore &c    = core_[in.engine & 1];
+        const int32_t     g    = ViewGridUnits();
+        const int32_t     from = view_start_ + static_cast<int32_t>(in.step) * g;
         if(in.sound) // first note of this press: decide between erase and add
         {
             edit_ok_ = in.step >= 0 && in.step < view_active_steps_; // past the end: inert
             if(edit_ok_)
             {
-                core_.EnsureLoop(bar_phase_, SeedBars());
-                core_.BeginEditPass();
-                edit_erase_ = core_.HasNotesIn(in.engine, from, from + g);
+                c.EnsureLoop(bar_phase_, SeedBars());
+                c.BeginEditPass();
+                edit_erase_ = c.HasNotesIn(in.engine, from, from + g);
                 if(edit_erase_)
-                    core_.EraseRange(in.engine, from, from + g);
+                    c.EraseRange(in.engine, from, from + g);
             }
         }
         if(edit_ok_ && !edit_erase_)
-            core_.InsertNote(in.engine, in.key, in.nn, in.note, from, StepDurUs(g),
-                             static_cast<uint8_t>(ViewGridIndex()));
+            c.InsertNote(in.engine, in.key, in.nn, in.note, from, StepDurUs(g),
+                         static_cast<uint8_t>(ViewGridIndex()));
         view_tick_ = 0; // show it right away
     }
 
@@ -1019,7 +1124,8 @@ class NoteLooper : public looper::Output
         return static_cast<uint32_t>(g) * static_cast<uint32_t>(cm_->getInterval()) / 384u;
     }
 
-    looper::LoopCore core_;
+    looper::LoopCore core_[2]; // one loop per engine: [0] Chroma, [1] Slice
+    bool             was_running_[2];
 
     BaseEngine       **engines_ = nullptr;
     chompi::Hardware  *hw_      = nullptr;
@@ -1046,9 +1152,9 @@ class NoteLooper : public looper::Output
     int             transpose_step_ = 0; // knob steps from 0
     int             knob_turns_     = 0; // detents toward the next step
     int16_t         chroma_voice_[128] = {}; // engine voice used for each Chroma note
-    volatile int8_t key_grid_[kNumKeyIds];   // U5: grid of the note on each key id, -1 = by hand
+    volatile int8_t key_grid_[kNumKeyIds];   // grid of the note on each key id, -1 = by hand
 
-    // U5: Slice slot window (set from the UI), and the voice each Slice key's note uses
+    // Slice slot window (set from the UI), and the voice each Slice key's note uses
     volatile int8_t slice_offset_;
     int16_t         slice_voice_[32];
 
@@ -1075,19 +1181,20 @@ class NoteLooper : public looper::Output
 
     // step view: written in the audio callback, read by the UI
     volatile bool     step_view_;
-    volatile uint8_t  view_engine_ = 0;
-    volatile uint32_t selected_;          // keys whose notes a step press places (bit = SwId)
-    uint32_t          swallowed_;         // keys taken while Play + Loop are held
+    volatile uint8_t  view_engine_ = 0; // the engine the UI is on
+    uint8_t           view_core_;       // the loop the step view last showed
+    volatile uint32_t selected_;        // keys whose notes a step press places (bit = SwId)
+    uint32_t          swallowed_;       // keys taken while Play + Loop are held
     uint8_t           view_tick_;
-    int32_t           view_start_;        // U5: loop position of the window's first step
+    int32_t           view_start_;      // loop position of the window's first step
     volatile uint32_t view_mask_;
-    volatile int8_t   view_grid_[kViewSteps]; // U5: grid of each step's note(s), -1 = none
+    volatile int8_t   view_grid_[kViewSteps]; // grid of each step's note(s), -1 = none
     volatile int8_t   view_play_;
     int               view_active_steps_; // steps of the window inside the editable range
-    volatile Nav      nav_fwd_;           // U5
-    volatile Nav      nav_back_;          // U5
-    uint32_t          nav_ms_;            // U5: last nav press
-    bool              play_in_view_;      // U5: the playhead was inside the window last update
+    volatile Nav      nav_fwd_;
+    volatile Nav      nav_back_;
+    uint32_t          nav_ms_;            // last nav press
+    bool              play_in_view_;      // the playhead was inside the window last update
     bool              edit_ok_;           // current press: within the editable range
     bool              edit_erase_;        // current press: erasing rather than adding
 };
