@@ -510,7 +510,7 @@ int main(void)
     else if(vol_state > 4000)
         ui.TestMode();
 
-    hw.usb_sw.Write(true);     // give USB control
+    hw.usb_sw.Write(false);     // give USB control
     daisy::System::Delay(1); // Wait a sec
     hw.MpWrite(0x0a, 0B00100100); // AutoDPDM
     daisy::System::Delay(1); // Wait a sec
