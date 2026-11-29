@@ -1199,4 +1199,76 @@ class NoteLooper : public looper::Output
     looper::LoopCore core_[2]; // one loop per engine: [0] Chroma, [1] Slice
     bool             was_running_[2];
     LayerSwitcher   *switcher_ = nullptr;
-    volatile uint8_t view_layer_[2]; // layer in
+    volatile uint8_t view_layer_[2]; // layer in view, per engine
+
+    BaseEngine       **engines_ = nullptr;
+    chompi::Hardware  *hw_      = nullptr;
+    clockManager      *cm_      = nullptr;
+
+    daisy::FIFO<LooperInput, 64> input_fifo_;
+
+    uint8_t midi_ch_[2];
+    bool    transport_out_;
+    bool    initialized_ = false;
+
+    // quantize grid: set from the UI (main loop), read in the audio callback
+    volatile int8_t grid_home_   = looper::kGridSixteenth;
+    volatile int8_t grid_offset_ = 0;
+    uint32_t        grid_changed_ms_ = 0;
+    bool            grid_shown_      = false;
+
+    // bar phase for the LEDs: set in the audio callback, read by the UI (main loop)
+    volatile int32_t bar_phase_          = 0;
+    uint32_t         clock_origin_units_ = 0; // timeline position the clock last started at
+
+    // Chroma key transpose: set from the UI (main loop), read in the audio callback
+    volatile int8_t transpose_      = 0; // semitones
+    int             transpose_step_ = 0; // knob steps from 0
+    int             knob_turns_     = 0; // detents toward the next step
+    int16_t         chroma_voice_[kNumLayers][128] = {}; // voice used for each Chroma note, per layer
+    volatile int8_t key_grid_[kNumKeyIds];   // grid of the note on each key id, -1 = by hand
+
+    // Slice slot window (set from the UI), and the voice each Slice key's note uses
+    volatile int8_t slice_offset_;
+    int16_t         slice_voice_[kNumLayers][32];
+
+    // CHOMPI key gesture
+    bool     chompi_down_;
+    bool     chompi_shift_;
+    bool     chompi_candidate_;
+    bool     chompi_other_;
+    uint32_t chompi_press_ms_;
+    uint32_t chompi_press_pos_;
+
+    // Loop key gesture
+    bool     loop_down_;
+    bool     loop_shift_;
+    bool     loop_clear_fired_;
+    uint32_t loop_press_ms_;
+
+    // Play key, and the Play + Loop view gesture
+    bool     play_down_;
+    bool     play_tap_ok_;  // release toggles the transport
+    bool     view_armed_;   // Play and Loop both down
+    bool     view_fired_;   // this hold already switched views
+    uint32_t view_press_ms_;
+
+    // step view: written in the audio callback, read by the UI
+    volatile bool     step_view_;
+    volatile uint8_t  view_engine_ = 0; // the engine the UI is on
+    uint8_t           view_core_;       // the loop the step view last showed
+    volatile uint32_t selected_;        // keys whose notes a step press places (bit = SwId)
+    uint32_t          swallowed_;       // keys taken while Play + Loop are held
+    uint8_t           view_tick_;
+    int32_t           view_start_;      // loop position of the window's first step
+    volatile uint32_t view_mask_;
+    volatile int8_t   view_grid_[kViewSteps]; // grid of each step's note(s), -1 = none
+    volatile int8_t   view_play_;
+    int               view_active_steps_; // steps of the window inside the editable range
+    volatile Nav      nav_fwd_;
+    volatile Nav      nav_back_;
+    uint32_t          nav_ms_;            // last nav press
+    bool              play_in_view_;      // the playhead was inside the window last update
+    bool              edit_ok_;           // current press: within the editable range
+    bool              edit_erase_;        // current press: erasing rather than adding
+};
