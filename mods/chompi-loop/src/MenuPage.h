@@ -930,32 +930,22 @@ namespace chompi
             {                
                 if(rising && !no_sd_card_)
                 {
+                    // LOOPER: TEMPO silenced every voice of the engine you were leaving
+                    // here (unless its arpeggiator was playing), so a key held across the
+                    // switch couldn't hang. With the looper, key releases reach both
+                    // engines' loops and end the right note, so nothing is silenced: a
+                    // held key sounds until you let go, and the other engine's loop
+                    // plays on untouched.
                     if(buttonID == static_cast<uint16_t>(Hardware::SwId::KEY_16)) { // This will happen repeatedly (bad)
                         fx_->setEngine(CHROMATIC);
                         saveState(1, state_->getState());
                         recallState(0, state_->getState(), false);
-                        if (!arpSeq_->getPlay(SLICE) && !arpSeq_->getEngineSustain(1)) {
-                            for (size_t i = 0; i < NUM_VOICES; ++i) {
-                                float nn = engines_[SLICE]->chokeVoice(i);
-                                if (nn != -99.f) {
-                                    hw_->queueMidiNote(midi_channel[1], static_cast<int>(nn + 60), 127, NoteOff);
-                                }
-                            }
-                        }
                         arpSeq_->setEngine(true);
                     }
                     else {
                         fx_->setEngine(SLICE);
                         saveState(0, state_->getState());
                         recallState(1, state_->getState(), false);
-                        if (!arpSeq_->getPlay(CHROMATIC) && !arpSeq_->getEngineSustain(0)) {
-                            for (size_t i = 0; i < NUM_VOICES; ++i) {
-                                float nn = engines_[CHROMATIC]->chokeVoice(i);
-                                if (nn != -99.f) {
-                                    hw_->queueMidiNote(midi_channel[0], static_cast<int>(nn + 60), 127, NoteOff);
-                                }
-                            }
-                        }
                         arpSeq_->setEngine(false);
                     }
                 }
