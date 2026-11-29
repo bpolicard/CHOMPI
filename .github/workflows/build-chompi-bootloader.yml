@@ -42,3 +42,15 @@ jobs:
         with:
           name: chompi_bootloader_v6_4
           path: firmware/chompi-bootloader-v6.4-beta/bootloader/build/chompi_bootloader_v6_4.bin
+
+      - name: Why does it differ?
+        run: |
+          cd "$BOOT_DIR"
+          BIN=bootloader/build/chompi_bootloader_v6_4.bin
+          echo "== size: $(wc -c < $BIN) bytes (release: 119612) =="
+          echo "== files changed from the commit (should be none) =="
+          git status --porcelain -- . || true
+          echo "== build paths or dates inside the binary =="
+          strings -n 6 "$BIN" | grep -nE '/home/runner|/Users/|/work/|[A-Z][a-z]{2} [ 0-9][0-9] 20[0-9]{2}|[0-9]{2}:[0-9]{2}:[0-9]{2}' || echo "(none found)"
+          echo "== source uses of __FILE__ / __DATE__ / __TIME__ =="
+          grep -rnE '__FILE__|__DATE__|__TIME__' bootloader shared cube_dfu libs/libDaisy/src 2>/dev/null | head -20 || true
