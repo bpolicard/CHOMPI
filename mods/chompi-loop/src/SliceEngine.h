@@ -3,6 +3,7 @@
 #include "daisysp.h"
 #include "SampleManager.h"
 #include "hardware.h"
+#include "Layers.h"
 
 struct SliceInfo {
     void *start;
@@ -25,6 +26,10 @@ class sliceVoice {
         player_.setLoop(false);
         key = -1;
         slice = -1; // LOOPER
+        layer = 0;  // LOOPER
+        gate_ = false;
+        activeFromUser = false;
+        activeFromSequencer = false;
         amp_env_.Init(sr);
         amp_env_.SetSustainLevel(1.f);
         amp_env_.SetAttackTime(.005f);
@@ -60,6 +65,7 @@ class sliceVoice {
     float frequency;
     int key;
     int slice; // LOOPER: which of the 16 slices this voice plays (-1 = none yet)
+    int layer; // LOOPER: which layer's sample and settings this voice plays
     float nn;
     bool activeFromUser;
     bool activeFromSequencer;
@@ -68,6 +74,10 @@ class sliceVoice {
     private:
 };
 
+/** LOOPER: the Slice engine with two layers. Every setting function acts on the
+ *  edit layer (the layer in view); a voice takes its layer's slices and settings when
+ *  a note starts on it; each layer has its own mix bus (volume, pan, reducer, filter).
+ *  The 15 slice keys reach 16 slices through a slot window (shared by both layers). */
 class sliceEngine : public BaseEngine {
     public:
     sliceEngine() {}
@@ -80,73 +90,68 @@ class sliceEngine : public BaseEngine {
         osc.SetAmp(.1f);
 
         sample_manager_ = sample_manager;
+        sample_rate_ = sample_rate;
 
-        filter_.Init(sample_rate);
-        setMasterCutoff(.5f);
-        setMasterRes(0.f);
-
-        rd_l_.Init();
-        rd_l_.SetFreq(1.f);
-        rd_r_.Init();
-        rd_r_.SetFreq(1.f);
-
-        pan_ = pan_target_ = .5f;
-
-        stored_release_ = .005f;
-
-        reduce_ = false;
-        slice_offset_ = 0; // LOOPER
-
-        sample_vol_ = sample_vol_target_ = .6f;
-        global_pitch_ = 1.f;
-        reverse = fifth = false;
-        encoder_chunk = 0;
-
-        voice_slot_ = 1;
-        loop = false;
-        sustain = true;
+        slice_offset_ = 0;
+        edit_layer_ = 0;
+        for (int l = 0; l < kNumLayers; ++l) {
+            InitLayer(l);
+        }
 
         for (size_t i = 0; i < NUM_VOICES; ++i) {
             myVoices[i].Init(sample_rate);
+            myVoices[i].prioroty = i + 1;
         }
     }
 
     void Process(const float *const *in, float **out, size_t size) override {
-        float outl[size];
-        float outr[size];
+        float bus_l[kNumLayers][48];
+        float bus_r[kNumLayers][48];
+        if (size > 48) {
+            size = 48;
+        }
+        // the second bus only runs once layer 2 has a bank
+        const int nl = layers_[1].assigned ? 2 : 1;
+
         for (size_t i = 0; i < size; ++i) {
-            fonepole(sample_vol_, sample_vol_target_, .001f);
-            fonepole(pan_, pan_target_, .001f);
-            float sigl = 0.f;
-            float sigr = 0.f;
+            float sl[kNumLayers] = {0.f, 0.f};
+            float sr[kNumLayers] = {0.f, 0.f};
             for (size_t voice = 0; voice < NUM_VOICES; ++voice) {
-                myVoices[voice].Process(&sigl, &sigr);
+                const int l = myVoices[voice].layer & 1;
+                myVoices[voice].Process(&sl[l], &sr[l]);
             }
-            float pan_l = (1.f - pan_) * 2.f;
-            float pan_r = pan_ * 2.f;
-            outl[i] = sigl * .125f * sample_vol_ * pan_l;
-            outr[i] = sigr * .125f * sample_vol_ * pan_r;
-        }
-
-        for (size_t i = 0; i < size; ++i) {
-            if (reduce_) {
-                outl[i] = rd_l_.Process(outl[i]);
-                outr[i] = rd_r_.Process(outr[i]);
-            }
-            else {
-                rd_l_.Process(outl[i]);
-                rd_r_.Process(outr[i]);
+            for (int l = 0; l < nl; ++l) {
+                Layer &L = layers_[l];
+                fonepole(L.vol, L.vol_target, .001f);
+                fonepole(L.pan, L.pan_target, .001f);
+                const float pan_l = (1.f - L.pan) * 2.f;
+                const float pan_r = L.pan * 2.f;
+                bus_l[l][i] = sl[l] * .125f * L.vol * pan_l;
+                bus_r[l][i] = sr[l] * .125f * L.vol * pan_r;
             }
         }
 
-        filter_.SetControl(master_cutoff_);
-        for (size_t i = 0; i < size; ++i) {
-            filter_.Process(outl[i], outr[i], &outl[i], &outr[i]);
+        for (int l = 0; l < nl; ++l) {
+            Layer &L = layers_[l];
+            for (size_t i = 0; i < size; ++i) {
+                if (L.reduce) {
+                    bus_l[l][i] = L.rd_l.Process(bus_l[l][i]);
+                    bus_r[l][i] = L.rd_r.Process(bus_r[l][i]);
+                }
+                else {
+                    L.rd_l.Process(bus_l[l][i]);
+                    L.rd_r.Process(bus_r[l][i]);
+                }
+            }
+            L.filter.SetControl(L.master_cutoff);
+            for (size_t i = 0; i < size; ++i) {
+                L.filter.Process(bus_l[l][i], bus_r[l][i], &bus_l[l][i], &bus_r[l][i]);
+            }
         }
 
         for (size_t i = 0; i < size; ++i) {
-            out[0][i] = outl[i];
-            out[1][i] = outr[i];
+            out[0][i] = bus_l[0][i] + (nl > 1 ? bus_l[1][i] : 0.f);
+            out[1][i] = bus_r[0][i] + (nl > 1 ? bus_r[1][i] : 0.f);
         }
     }
 
@@ -156,7 +161,8 @@ class sliceEngine : public BaseEngine {
 
     // LOOPER: a request is for a slice if its key is a slice key, or if it names
     // its slice outright (transpose_nn = slice + 1). The looper uses key ids above
-    // 31 for a looped slice that no key plays at the current slot window.
+    // 31 for a looped slice that no key plays at the current slot window, and adds
+    // kLayerKeyOffset for layer-2 notes.
     static bool isSliceRequest(const KeyRequest &req) {
         if (req.key_ < 0) {
             return false;
@@ -164,7 +170,8 @@ class sliceEngine : public BaseEngine {
         if (req.transpose_nn_ >= 1.f) {
             return true;
         }
-        return req.key_ <= 31 && sliceMap[req.key_] != 99;
+        const int k = BaseKey(req.key_);
+        return k <= 31 && sliceMap[k] != 99;
     }
 
     void ProcessKeyReqs() {
@@ -199,11 +206,12 @@ class sliceEngine : public BaseEngine {
 
     int sliceForRequest(float transpose_nn, int key) const {
         int s;
+        const int k = BaseKey(key);
         if (transpose_nn >= 1.f) {
             s = static_cast<int>(transpose_nn) - 1;
         }
-        else if (key >= 0 && key <= 31 && sliceMap[key] != 99) {
-            s = static_cast<int>(sliceMap[key]) + slice_offset_;
+        else if (k >= 0 && k <= 31 && sliceMap[k] != 99) {
+            s = static_cast<int>(sliceMap[k]) + slice_offset_;
         }
         else {
             s = 0;
@@ -214,7 +222,13 @@ class sliceEngine : public BaseEngine {
     }
 
     void StartPlayback(float transpose_nn, int key, float vel, KeyRequest::Source src) {
-        const int slice = sliceForRequest(transpose_nn, key); // LOOPER
+        // LOOPER: the key id carries the layer; a layer with no bank yet plays nothing
+        const int layer = LayerOfKey(key);
+        Layer &L = layers_[layer];
+        if (!L.assigned) {
+            return;
+        }
+        const int slice = sliceForRequest(transpose_nn, key);
 
         // Find if the key is already being played
         int idx = -1;
@@ -229,8 +243,8 @@ class sliceEngine : public BaseEngine {
         if (idx != -1) {
             int p;
             myVoices[idx].gate_ = true;
-            if (slice != myVoices[idx].slice) { // LOOPER: same key, other slice
-                myVoices[idx].setStartEnd(mySlices[slice].start, mySlices[slice].numSamples);
+            if (slice != myVoices[idx].slice) { // same key, other slice
+                myVoices[idx].setStartEnd(L.slices[slice].start, L.slices[slice].numSamples);
                 myVoices[idx].slice = slice;
             }
             myVoices[idx].player_.resetPlayer(myVoices[idx].amp_env_.IsRunning());
@@ -274,19 +288,21 @@ class sliceEngine : public BaseEngine {
 
             // Assign the new note to the selected voice
             if (voiceToSteal != -1) {
-                myVoices[voiceToSteal].setStartEnd(mySlices[slice].start, mySlices[slice].numSamples);
-                myVoices[voiceToSteal].slice = slice; // LOOPER
-                myVoices[voiceToSteal].setFrequency(keyToFrequency(0.f)); // LOOPER: slices aren't pitched by nn
-                myVoices[voiceToSteal].key = key;
-                myVoices[voiceToSteal].nn = 0.f;
-                myVoices[voiceToSteal].gate_ = true;
-                myVoices[voiceToSteal].player_.resetPlayer(myVoices[voiceToSteal].amp_env_.IsRunning());
-                myVoices[voiceToSteal].prioroty = 0;  // Reset priority
+                sliceVoice &v = myVoices[voiceToSteal];
+                ApplyLayerToVoice(v, layer, slice); // LOOPER: this layer's slice and settings
+                v.setFrequency(keyToFrequency(0.f)); // slices aren't pitched by nn
+                v.key = key;
+                v.nn = 0.f;
+                v.gate_ = true;
+                v.player_.resetPlayer(v.amp_env_.IsRunning());
+                v.prioroty = 0;  // Reset priority
+                v.activeFromUser = false;
+                v.activeFromSequencer = false;
                 if (src == KeyRequest::Source::USER) {
-                    myVoices[voiceToSteal].activeFromUser = true;
+                    v.activeFromUser = true;
                 }
                 else {
-                    myVoices[voiceToSteal].activeFromSequencer = true;
+                    v.activeFromSequencer = true;
                 }
             }
 
@@ -324,6 +340,7 @@ class sliceEngine : public BaseEngine {
     }
 
     void setGlobalPitchFree(float val) override {
+        Layer &L = layers_[edit_layer_];
         val = val < .5f ? (.5f - val) * -2.f : (val - .5f) * 2.f; // 1 - 0 - 1
 
         float pitch;
@@ -335,39 +352,41 @@ class sliceEngine : public BaseEngine {
         else // 1x - 2x
             pitch = (val - .66 * inv) * 2.941176 + 1.f * inv;
 
-        global_pitch_ = pitch;
-        reverse = pitch < 0.f;
+        L.global_pitch = pitch;
+        L.reverse = pitch < 0.f;
         for (size_t i = 0; i < NUM_VOICES; ++i) {
+            if (myVoices[i].layer != edit_layer_) continue;
             myVoices[i].player_.setReverse(pitch < 0.f);
             myVoices[i].player_.setGlobalFrequency(fabs(pitch));
         }
     }
 
     float setGlobalPitchQuantized(int16_t turns, float enc_pos) override {
-        encoder_chunk += turns * .25f;
-            if(encoder_chunk >= 1.f || encoder_chunk <= -1.f) {
+        Layer &L = layers_[edit_layer_];
+        L.encoder_chunk += turns * .25f;
+            if(L.encoder_chunk >= 1.f || L.encoder_chunk <= -1.f) {
                 // get current semi
-                encoder_chunk = round(encoder_chunk);
+                L.encoder_chunk = round(L.encoder_chunk);
 
-                float pitch = global_pitch_;
+                float pitch = L.global_pitch;
                 float orig_pitch = pitch;
 
                 // snap to fifths and octaves
                 // calculate the consts via 2^(x/12) e.g. 2^(-5/12) for down 5 semis
                 float mul;
-                if(!reverse)
+                if(!L.reverse)
                 {
-                    if(fifth)
-                        mul = encoder_chunk < 0 ? .667419927085f : 1.33483985417f;
+                    if(L.fifth)
+                        mul = L.encoder_chunk < 0 ? .667419927085f : 1.33483985417f;
                     else
-                        mul = encoder_chunk < 0 ? .749153538438f : 1.49830707688f;
+                        mul = L.encoder_chunk < 0 ? .749153538438f : 1.49830707688f;
                 }
                 else
                 {
-                    if(fifth)
-                        mul = encoder_chunk < 0 ? 1.33483985417f : .667419927085f;
+                    if(L.fifth)
+                        mul = L.encoder_chunk < 0 ? 1.33483985417f : .667419927085f;
                     else
-                        mul = encoder_chunk < 0 ? 1.49830707688f : .749153538438f;                            
+                        mul = L.encoder_chunk < 0 ? 1.49830707688f : .749153538438f;                            
                 }
 
                 // jump, then do nothing if we've gone over the end
@@ -375,8 +394,8 @@ class sliceEngine : public BaseEngine {
                 if(pitch > 2.f || pitch < -2.f)
                     return enc_pos;
 
-                fifth = !fifth;
-                encoder_chunk = 0.f;
+                L.fifth = !L.fifth;
+                L.encoder_chunk = 0.f;
 
                 // handle direction change
                 if(pitch < .0625)
@@ -384,29 +403,32 @@ class sliceEngine : public BaseEngine {
                     // we weren't already in the turn-around zone
                     if(orig_pitch > .0625)
                     {
-                        fifth = !fifth;
+                        L.fifth = !L.fifth;
                         pitch = orig_pitch;
-                        reverse = !reverse;
+                        L.reverse = !L.reverse;
                         for (size_t i = 0; i < NUM_VOICES; ++i) {
-                            myVoices[i].player_.setReverse(reverse);
+                            if (myVoices[i].layer != edit_layer_) continue;
+                            myVoices[i].player_.setReverse(L.reverse);
                         }
                     }
                     // we were already in the zone, and we're headed over the middle
-                    else if((reverse && turns > 0) || (!reverse && turns < 0))
+                    else if((L.reverse && turns > 0) || (!L.reverse && turns < 0))
                     {
-                        fifth = !fifth;
+                        L.fifth = !L.fifth;
                         pitch = orig_pitch;
-                        reverse = !reverse;
+                        L.reverse = !L.reverse;
                         for (size_t i = 0; i < NUM_VOICES; ++i) {
-                            myVoices[i].player_.setReverse(reverse);
+                            if (myVoices[i].layer != edit_layer_) continue;
+                            myVoices[i].player_.setReverse(L.reverse);
                         }
                     }
                 }
 
                 for (size_t i = 0; i < NUM_VOICES; ++i) {
+                    if (myVoices[i].layer != edit_layer_) continue;
                     myVoices[i].player_.setGlobalFrequency(fabs(pitch));
                 }
-                global_pitch_ = pitch;
+                L.global_pitch = pitch;
 
                 if(pitch < .5f) // 0 - .33
                     pitch = (pitch - .01) * 0.673469f;
@@ -415,20 +437,22 @@ class sliceEngine : public BaseEngine {
                 else // .66 - 1
                     pitch = (pitch - 1.f) * .34f + .66f;
                 
-                return reverse ? (1.f - pitch) * .5f : pitch * .5f + .5f;
+                return L.reverse ? (1.f - pitch) * .5f : pitch * .5f + .5f;
             }
 
         return enc_pos;
     }
 
     void resetGlobalPitchQuant() override {
-        encoder_chunk = 0.f;
-        fifth = false;
+        layers_[edit_layer_].encoder_chunk = 0.f;
+        layers_[edit_layer_].fifth = false;
     }
 
+    /** Is a key of the layer in view sounding? (For the key LEDs.) */
     bool isKeyPlaying(size_t key) override {
+        const int k = static_cast<int>(key) + kLayerKeyOffset * edit_layer_;
         for (int i = 0; i < NUM_VOICES; ++i) {
-            if (myVoices[i].key == static_cast<int>(key) && myVoices[i].gate_) {
+            if (myVoices[i].key == k && myVoices[i].gate_) {
                 return true;
             }
         }
@@ -436,17 +460,14 @@ class sliceEngine : public BaseEngine {
     }
 
     void setSample(size_t slot) override {
-
-        void *st = sample_manager_->getNextSample(slot, 1);
-
-        sample_start_ = st;
-        sample_bytes_ = sample_manager_->getNextSampleSize(slot, 1);
-        window_start_ = 0;
-        window_end_ = sample_bytes_;
-
-        updateSlices();
-
-        voice_slot_ = slot + 1;
+        Layer &L = layers_[edit_layer_];
+        L.sample_start = sample_manager_->getNextSample(slot, 1);
+        L.sample_bytes = sample_manager_->getNextSampleSize(slot, 1);
+        L.window_start = 0;
+        L.window_end = L.sample_bytes;
+        L.assigned = true;
+        L.voice_slot = slot + 1;
+        updateSlices(edit_layer_);
     }
 
     void saveFileToSlot(size_t slot) override {
@@ -469,7 +490,9 @@ class sliceEngine : public BaseEngine {
         if (amount < .008) {
             amount = .001;
         }
+        layers_[edit_layer_].attack_s = amount * 5.f;
         for (int i = 0; i < NUM_VOICES; ++i) {
+            if (myVoices[i].layer != edit_layer_) continue;
             myVoices[i].amp_env_.SetAttackTime(amount * 5.f, 1.f);
         }
     }
@@ -478,31 +501,35 @@ class sliceEngine : public BaseEngine {
         if (amount < .008) {
             amount = .005;
         }
+        layers_[edit_layer_].release_s = amount;
         for (int i = 0; i < NUM_VOICES; ++i) {
+            if (myVoices[i].layer != edit_layer_) continue;
             myVoices[i].amp_env_.SetReleaseTime(amount);
         }
-        stored_release_ = amount;
     }
 
     void setStartPoint(float amount) override {
-        window_start_ = static_cast<size_t>(amount * sample_bytes_);
-        updateSlices();
+        Layer &L = layers_[edit_layer_];
+        L.window_start = static_cast<size_t>(amount * L.sample_bytes);
+        updateSlices(edit_layer_);
     }
 
     void setEndPoint(float amount) override {
-        window_end_ = static_cast<size_t>(amount * sample_bytes_);
-        updateSlices();
+        Layer &L = layers_[edit_layer_];
+        L.window_end = static_cast<size_t>(amount * L.sample_bytes);
+        updateSlices(edit_layer_);
     }
 
     void setMasterCutoff(float amount) override {
+        Layer &L = layers_[edit_layer_];
         if (amount > .45 && amount < .55) {
             //dead zone
-            master_cutoff_ = .5;
+            L.master_cutoff = .5;
             setMasterRes(0.f);
         }
         else {
-            master_cutoff_ = amount < .45 ? amount * 1.111111111f : (amount - .1) * 1.111111111f; //scale back
-            master_cutoff_ = fclamp(master_cutoff_, 0.f, 1.f);
+            L.master_cutoff = amount < .45 ? amount * 1.111111111f : (amount - .1) * 1.111111111f; //scale back
+            L.master_cutoff = fclamp(L.master_cutoff, 0.f, 1.f);
             if ((amount > .4 && amount < .45) || (amount > .55 && amount < .6)) {
                 setMasterRes(fabsf(0.5f - amount) * 9.f - 0.45f);
             }
@@ -514,69 +541,56 @@ class sliceEngine : public BaseEngine {
 
     void setMasterRes(float amount) override {
         amount = fclamp(amount, 0.f, .99f); //This has to be limited
-        filter_.SetRes(amount);
+        layers_[edit_layer_].filter.SetRes(amount);
     }
 
     void setPan(float amount) override {
-        pan_target_ = amount;
+        layers_[edit_layer_].pan_target = amount;
     }
 
     void setSampleReducer(float amount) override {
+        Layer &L = layers_[edit_layer_];
         if (amount > 0.f) {
             amount = (1.0f - amount) * 0.45f;
             amount = fclamp(amount, .01f, 1.f);
-            rd_l_.SetFreq(amount);
-            rd_r_.SetFreq(amount);
-            reduce_ = true;
+            L.rd_l.SetFreq(amount);
+            L.rd_r.SetFreq(amount);
+            L.reduce = true;
         }
         else {
-            reduce_ = false;
+            L.reduce = false;
         }
     }
 
     void setSampleVolume(float amount) override {
-        sample_vol_target_ = amount;
+        layers_[edit_layer_].vol_target = amount;
     }
 
     uint8_t getVoiceSlot() override {
-        return voice_slot_;
+        return layers_[edit_layer_].voice_slot;
     }
 
     void setLoop(float amount) override {
-        if (amount > .5) {
-            if (loop == false) {
-                for (size_t i = 0; i < NUM_VOICES; ++i) {
-                    myVoices[i].player_.setLoop(true);
-                }
-                loop = true;
-            }
-        }
-        else {
-            if (loop == true) {
-                for (size_t i = 0; i < NUM_VOICES; ++i) {
-                    myVoices[i].player_.setLoop(false);
-                }
-                loop = false;
+        Layer &L = layers_[edit_layer_];
+        const bool want = amount > .5f;
+        if (L.loop != want) {
+            L.loop = want;
+            for (size_t i = 0; i < NUM_VOICES; ++i) {
+                if (myVoices[i].layer != edit_layer_) continue;
+                myVoices[i].player_.setLoop(want);
             }
         }
     }
 
     void setSustain(float amount) override {
-        if (amount > .5f) {
-            if (sustain == false) {
-                for (size_t i = 0; i < NUM_VOICES; ++i) {
-                    myVoices[i].sustain = true;
-                }
-                sustain = true;
+        Layer &L = layers_[edit_layer_];
+        const bool want = amount > .5f;
+        if (L.sustain != want) {
+            L.sustain = want;
+            for (size_t i = 0; i < NUM_VOICES; ++i) {
+                if (myVoices[i].layer != edit_layer_) continue;
+                myVoices[i].sustain = want;
             }
-        }
-        else {
-            if (sustain == true) {
-                for (size_t i = 0; i < NUM_VOICES; ++i) {
-                    myVoices[i].sustain = false;
-                }
-            }
-            sustain = false;
         }
     }
 
@@ -592,31 +606,15 @@ class sliceEngine : public BaseEngine {
             myVoices[idx].amp_env_.SetReleaseTime(.005);
         }
         else {
-            myVoices[idx].amp_env_.SetReleaseTime(stored_release_);
+            myVoices[idx].amp_env_.SetReleaseTime(layers_[myVoices[idx].layer & 1].release_s);
         }
     }
 
     void updateStartEnd(float start, float end) {
-        window_start_ = static_cast<size_t>(start * sample_bytes_);
-        window_end_ = static_cast<size_t>(end * sample_bytes_);
-        updateSlices();
-    }
-
-    void updateSlices() {
-        size_t cur_sample_size_ = window_end_ - window_start_;
-        size_t slice_size_ = cur_sample_size_ / kMaxSlices;
-
-        for (size_t i = 0; i < kMaxSlices; ++i) {
-            mySlices[i].start = sample_start_ + (window_start_ + i * slice_size_) * 4;
-            mySlices[i].numSamples = slice_size_;
-        }
-        // LOOPER: each voice keeps the slice it was started with
-        for (size_t i = 0; i < NUM_VOICES; ++i) {
-            const int s = myVoices[i].slice;
-            if (s >= 0 && s < static_cast<int>(kMaxSlices)) {
-                myVoices[i].setStartEnd(mySlices[s].start, mySlices[s].numSamples);
-            }
-        }
+        Layer &L = layers_[edit_layer_];
+        L.window_start = static_cast<size_t>(start * L.sample_bytes);
+        L.window_end = static_cast<size_t>(end * L.sample_bytes);
+        updateSlices(edit_layer_);
     }
 
     void getActiveKeys(uint16_t *activeKeys, float *nns) override {
@@ -642,30 +640,111 @@ class sliceEngine : public BaseEngine {
         (void)t; // LOOPER: key 15 no longer alternates slices; kept for the arpeggiator's calls
     }
 
-    SliceInfo mySlices[kMaxSlices];
+    // ---- LOOPER: layers ----
 
-    uint8_t voice_slot_;
-    float sample_vol_, sample_vol_target_;
-    float global_pitch_;
-    bool reverse, fifth;
-    float encoder_chunk;
-    float master_cutoff_;
-    float pan_, pan_target_;
+    /** The layer the setting functions act on (the layer in view). */
+    void setEditLayer(int layer) { edit_layer_ = layer > 0 ? 1 : 0; }
+    int getEditLayer() const { return edit_layer_; }
+    /** A layer has a bank once a sample has been set on it. */
+    bool layerAssigned(int layer) const { return layers_[layer & 1].assigned; }
+    /** The bank (1-15) a layer plays. */
+    uint8_t getLayerSlot(int layer) const { return layers_[layer & 1].voice_slot; }
 
     private:
+
+    /** Everything a layer plays its notes with. */
+    struct Layer {
+        bool assigned;
+        void *sample_start;
+        size_t sample_bytes;
+        size_t window_start, window_end;
+        SliceInfo slices[kMaxSlices];
+        uint8_t voice_slot;
+        float attack_s, release_s;
+        float global_pitch;
+        bool reverse, fifth;
+        float encoder_chunk;
+        bool loop, sustain;
+        float vol, vol_target;
+        float pan, pan_target;
+        float master_cutoff;
+        bool reduce;
+        DjFilter filter;
+        SampleRateReducer rd_l, rd_r;
+    };
+
+    void InitLayer(int l) {
+        Layer &L = layers_[l];
+        L.assigned = false;
+        L.sample_start = nullptr;
+        L.sample_bytes = 0;
+        L.window_start = L.window_end = 0;
+        for (auto &s : L.slices) {
+            s.start = nullptr;
+            s.numSamples = 0;
+        }
+        L.voice_slot = 1;
+        L.attack_s = .005f;
+        L.release_s = .005f;
+        L.global_pitch = 1.f;
+        L.reverse = L.fifth = false;
+        L.encoder_chunk = 0.f;
+        L.loop = false; // Slice doesn't loop by default (as TEMPO)
+        L.sustain = true;
+        L.vol = L.vol_target = .6f;
+        L.pan = L.pan_target = .5f;
+        L.reduce = false;
+        L.filter.Init(sample_rate_);
+        L.rd_l.Init();
+        L.rd_l.SetFreq(1.f);
+        L.rd_r.Init();
+        L.rd_r.SetFreq(1.f);
+        const int keep = edit_layer_;
+        edit_layer_ = l;
+        setMasterCutoff(.5f);
+        setMasterRes(0.f);
+        edit_layer_ = keep;
+    }
+
+    /** Recompute a layer's 16 slices from its sample window, and re-point the voices
+     *  of that layer at their slices. */
+    void updateSlices(int l) {
+        Layer &L = layers_[l];
+        size_t cur_sample_size_ = L.window_end > L.window_start ? L.window_end - L.window_start : 0;
+        size_t slice_size_ = cur_sample_size_ / kMaxSlices;
+        uint8_t *base = static_cast<uint8_t *>(L.sample_start);
+
+        for (size_t i = 0; i < kMaxSlices; ++i) {
+            L.slices[i].start = base ? base + (L.window_start + i * slice_size_) * 4 : nullptr;
+            L.slices[i].numSamples = slice_size_;
+        }
+        for (size_t i = 0; i < NUM_VOICES; ++i) {
+            if (myVoices[i].layer != l) continue;
+            const int s = myVoices[i].slice;
+            if (s >= 0 && s < static_cast<int>(kMaxSlices)) {
+                myVoices[i].setStartEnd(L.slices[s].start, L.slices[s].numSamples);
+            }
+        }
+    }
+
+    /** A voice about to play a note of layer l takes that layer's slice and settings. */
+    void ApplyLayerToVoice(sliceVoice &v, int l, int slice) {
+        const Layer &L = layers_[l];
+        v.layer = l;
+        v.slice = slice;
+        v.setStartEnd(L.slices[slice].start, L.slices[slice].numSamples);
+        v.player_.setReverse(L.reverse);
+        v.player_.setGlobalFrequency(fabsf(L.global_pitch));
+        v.player_.setLoop(L.loop);
+        v.sustain = L.sustain;
+        v.amp_env_.SetAttackTime(L.attack_s, 1.f);
+        v.amp_env_.SetReleaseTime(L.release_s);
+    }
+
     sampleManager *sample_manager_;
     daisysp::Oscillator osc;
-    bool loop, sustain;
-    bool reduce_;
-    int slice_offset_; // LOOPER: 0 or 1
-
-    DjFilter filter_;
-    SampleRateReducer rd_l_, rd_r_;
-
-    void* sample_start_;
-    size_t sample_bytes_;
-    size_t window_start_;
-    size_t window_end_;
-
-    float stored_release_;
-};  
+    float sample_rate_ = 48000.f;
+    int slice_offset_; // 0 or 1
+    int edit_layer_ = 0;
+    Layer layers_[kNumLayers];
+};
