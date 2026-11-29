@@ -62,6 +62,11 @@ float *slicePtr[2] = { sliceBuffer[0], sliceBuffer[1] };
 
 volatile uint32_t testTimer;
 
+// LOOPER: load meter. The longest audio callback since the main loop last read it,
+// in µs. The budget is one block: 24 samples at 48 kHz = 500 µs.
+volatile uint32_t loadPeakUs = 0;
+constexpr uint32_t kBlockBudgetUs = 500;
+
 bool testLoad; //To make sure wavetables don't get loaded until later
 bool testSDLoaded;
 
@@ -169,6 +174,9 @@ void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer out, s
     }
 
     testTimer = System::GetUs() - point1;
+    if (testTimer > loadPeakUs) {
+        loadPeakUs = testTimer; // LOOPER: load meter
+    }
 
     // meter.OnBlockEnd();
 }
@@ -266,6 +274,41 @@ uint8_t preset = 0;
 uint8_t bank = 0; 
 uint8_t mode = 0;
 
+/** LOOPER: load meter display. While the volume knob is held, the white keys show
+ *  the longest audio block of the last second as a bar: one key per 1/15 of the
+ *  500 µs budget; keys 1-9 green, 10-12 yellow, 13-15 red. Drawn after the page, so
+ *  it sits on top of whatever the page drew this frame. */
+static uint32_t shown_peak_us = 0;
+static uint32_t peak_window_ms = 0;
+static void DrawLoadMeter()
+{
+    if (now - peak_window_ms >= 1000) {
+        peak_window_ms = now;
+        shown_peak_us = loadPeakUs;
+        loadPeakUs = 0;
+    }
+    if (!hw.button_sr.State(static_cast<int>(Hardware::SwId::ENC_6_SW)) || ui.InTestMode()) {
+        return;
+    }
+    int lit = static_cast<int>((shown_peak_us * 15 + kBlockBudgetUs - 1) / kBlockBudgetUs);
+    if (lit > 15) lit = 15;
+    for (int i = 0; i < 15; i++) {
+        const int led = led_map[static_cast<int>(looper_ui::kWhiteKeys[i])];
+        if (i >= lit) {
+            SetSmtLed(led, 0, 0, 0);
+        }
+        else if (i < 9) {
+            SetSmtLedFloat(led, 0.f, 1.f, 0.f);
+        }
+        else if (i < 12) {
+            SetSmtLedFloat(led, 1.f, .95f, .05f);
+        }
+        else {
+            SetSmtLedFloat(led, 1.f, 0.f, 0.f);
+        }
+    }
+    fill_led_data();
+}
 
 void MainLoop(void* data)
 {
@@ -291,6 +334,7 @@ void MainLoop(void* data)
     if (now - uit > 1)
     {
         ui.DoEvents();
+        DrawLoadMeter(); // LOOPER
         //ui.ProcessMidi();
         uit = now;
     }
@@ -466,7 +510,7 @@ int main(void)
     else if(vol_state > 4000)
         ui.TestMode();
 
-    hw.usb_sw.Write(false);     // give USB control
+    hw.usb_sw.Write(true);     // give USB control
     daisy::System::Delay(1); // Wait a sec
     hw.MpWrite(0x0a, 0B00100100); // AutoDPDM
     daisy::System::Delay(1); // Wait a sec
