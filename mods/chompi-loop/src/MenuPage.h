@@ -6,7 +6,7 @@ constexpr uint8_t kSlotNone = 100;
 
 namespace chompi
 {
-    class MenuPage : public daisy::UiPage
+    class MenuPage : public daisy::UiPage, public LayerSwitcher
     {
     public:
 
@@ -67,6 +67,14 @@ namespace chompi
             loop = 1.f;
             reduce = 0.f;
             arp_randomness = 0.f;
+
+            // LAYERS
+            pending_bank_[0] = pending_bank_[1] = 0;
+            for (auto &e : layer_ui_) {
+                for (auto &l : e) {
+                    l.valid = false;
+                }
+            }
 
             fx_->setGranularFeedback(feedback);
 
@@ -453,6 +461,7 @@ namespace chompi
             SetSmtLedFloat(led_sel, pink[0], .7f * pink[1], .7f * pink[2]);
 
             // white keys
+            const uint8_t pending = pending_bank_[fx_->getEngine() & 1]; // LAYERS
             for (size_t i = 1; i < 16; i++)
             {
                 if(no_sd_card_ && i != 15)
@@ -467,6 +476,8 @@ namespace chompi
                     SetSmtLedFloat(25 - i, blue[0], blue[1], blue[2]);
                 else if((selected_slot == i && preset_mode == PresetMode::COPY_SRC) || (copy_src == i && preset_mode == PresetMode::COPY_DEST))
                     SetSmtLedFloat(25 - i, green[0], green[1], green[2]);
+                else if(pending == i && preset_mode == PresetMode::NONE) // LAYERS: waiting bank blinks
+                    SetSmtLedFloat(25 - i, blink_state, blink_state, blink_state);
                 else if(engines_[fx_->getEngine()]->getVoiceSlot() == i && preset_mode == PresetMode::NONE)
                     SetSmtLedFloat(25 - i, 1.f, 1.f, 1.f);
                 else if (
@@ -733,8 +744,53 @@ namespace chompi
             engines_[mode]->setSustain(sustain);
         }
 
-        /** LOOPER */
-        void SetLooper(NoteLooper *looper) { looper_ = looper; }
+        /** LOOPER (LAYERS: the shift menu also handles layer switches and pending banks) */
+        void SetLooper(NoteLooper *looper)
+        {
+            looper_ = looper;
+            if (looper_) {
+                looper_->SetLayerSwitcher(this);
+            }
+        }
+
+        // ---------------- LAYERS ----------------
+
+        /** Show and edit another layer of the engine you're on: the knobs swap to that
+         *  layer's values, the engine's settings follow it, and new notes go to it. */
+        void SwitchLayer(uint8_t eng, int layer) override
+        {
+            layer = layer > 0 ? 1 : 0;
+            if (!looper_ || eng != fx_->getEngine()) {
+                return;
+            }
+            const int cur = looper_->ViewLayer(eng);
+            if (cur == layer) {
+                return;
+            }
+            StoreLayerUi(eng, cur);
+            if (layer_ui_[eng & 1][layer].valid) {
+                LoadLayerUi(eng, layer);
+            }
+            EngineSetEditLayer(engines_, eng, layer);
+            looper_->SetViewLayer(eng, layer);
+        }
+
+        /** A sample of the engine is about to be triggered: a bank picked in the step
+         *  view that was waiting takes over the layer in view (its notes move with it). */
+        void ApplyPendingBank(uint8_t eng) override
+        {
+            if (eng != fx_->getEngine()) {
+                return;
+            }
+            const uint8_t slot = pending_bank_[eng & 1];
+            if (slot == 0) {
+                return;
+            }
+            pending_bank_[eng & 1] = 0;
+            if (engines_[eng]->isValidSample(slot)) {
+                SetVoiceSlot(slot - 1);
+            }
+        }
 
         bool OnButton(uint16_t buttonID,
                 uint8_t numberOfPresses,
@@ -1118,7 +1174,7 @@ namespace chompi
                             && !no_sd_card_)
                     {
                         selected_slot = slot_req;
-                        SetVoiceSlot(selected_slot - 1);
+                        PickBank(static_cast<uint8_t>(slot_req)); // LAYERS
                     }
                     else if(preset_mode == PresetMode::ERASE_SEL && slot_req != 15 && 
                             engines_[fx_->getEngine()]->isValidSample(slot_req))
@@ -1327,6 +1383,86 @@ namespace chompi
         inline void NoSDCard() { no_sd_card_ = true; }
 
     private:
+        // ---------------- LAYERS ----------------
+
+        /** A layer's knob values, kept while another layer is in view. */
+        struct LayerUi {
+            float pitch, start, end;          // enc_values[0][0..2]
+            float volume, attack, release;    // enc_values[1][0..2]
+            float filter;                     // enc_values[2][0]
+            float pan, reduce, loop, sustain; // the shift menu's own
+            bool valid;
+        };
+
+        void StoreLayerUi(size_t eng, int layer)
+        {
+            LayerUi &u = layer_ui_[eng & 1][layer & 1];
+            u.pitch = enc_values[0][0];
+            u.start = enc_values[0][1];
+            u.end = enc_values[0][2];
+            u.volume = enc_values[1][0];
+            u.attack = enc_values[1][1];
+            u.release = enc_values[1][2];
+            u.filter = enc_values[2][0];
+            u.pan = pan;
+            u.reduce = reduce;
+            u.loop = loop;
+            u.sustain = sustain;
+            u.valid = true;
+        }
+
+        void LoadLayerUi(size_t eng, int layer)
+        {
+            const LayerUi &u = layer_ui_[eng & 1][layer & 1];
+            enc_values[0][0] = u.pitch;
+            enc_values[0][1] = u.start;
+            enc_values[0][2] = u.end;
+            enc_values[1][0] = u.volume;
+            enc_values[1][1] = u.attack;
+            enc_values[1][2] = u.release;
+            enc_values[2][0] = u.filter;
+            pan = u.pan;
+            reduce = u.reduce;
+            loop = u.loop;
+            sustain = u.sustain;
+        }
+
+        /** Shift + white key picked a bank. Key view: it replaces the layer in view, as
+         *  in TEMPO. Step view: if the layer in view has no notes, it replaces it; if the
+         *  other layer is still empty, the bank goes there and it comes into view;
+         *  otherwise the bank waits, and takes over the layer in view (its notes move
+         *  with it) when you next trigger a sample on this engine. */
+        void PickBank(uint8_t slot)
+        {
+            const size_t eng = fx_->getEngine();
+            if (!looper_ || !looper_->InStepView()) {
+                pending_bank_[eng & 1] = 0;
+                SetVoiceSlot(slot - 1);
+                return;
+            }
+            const int view = looper_->ViewLayer(eng);
+            const int other = view ^ 1;
+            if (engines_[eng]->getVoiceSlot() == slot) {
+                pending_bank_[eng & 1] = 0; // already playing it: cancel a waiting bank
+                return;
+            }
+            if (!looper_->LayerHasNotes(eng, view)) {
+                pending_bank_[eng & 1] = 0;
+                SetVoiceSlot(slot - 1);
+                return;
+            }
+            if (!EngineLayerAssigned(engines_, eng, other)) {
+                pending_bank_[eng & 1] = 0;
+                SwitchLayer(eng, other);
+                SetVoiceSlot(slot - 1);
+                return;
+            }
+            pending_bank_[eng & 1] = slot;
+        }
+
+        LayerUi layer_ui_[2][kNumLayers]; // per engine, per layer
+        uint8_t pending_bank_[2];         // per engine: bank (1-15) waiting, 0 = none
+
         NoteLooper *looper_ = nullptr; // LOOPER
         clockManager *clock_manager_;
         BaseEngine **engines_;

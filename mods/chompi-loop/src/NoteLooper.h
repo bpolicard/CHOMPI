@@ -7,6 +7,11 @@
  *  the UI is on. Play (and MIDI Start / Stop) drives both, and when one loop starts
  *  by itself (its first note) the other starts with it, so their downbeats line up.
  *
+ *  Layers: each engine plays up to two sample banks at once. A note's layer travels
+ *  in its engine code (engine | layer << 1), so the loops keep each layer's notes
+ *  apart, and in its key id to the engine (+ kLayerKeyOffset for layer 2). Notes you
+ *  play or place go to the layer in view of their engine.
+ *
  *  Plain notes you play (keyboard or MIDI in, with no arpeggiator involved) are
  *  sounded by the looper rather than sent straight to the engines, so that with
  *  live quantize they can wait for the next grid line.
@@ -15,9 +20,9 @@
  *  note to the key that plays it now, so the key LEDs follow the pitches / slices.
  *
  *  And it runs the step view: Play + Loop held for a second switches the keys from
- *  playing notes to showing and editing the current engine's loop. The 15 white keys
- *  are a window of 15 steps of the current grid; the end black keys slide the window
- *  and can append dormant bars past the loop's end.
+ *  playing notes to showing and editing the current engine's loop (the layer in
+ *  view). The 15 white keys are a window of 15 steps of the current grid; the end
+ *  black keys slide the window and can append dormant bars past the loop's end.
  *
  *  Threading: two contexts talk to the looper.
  *   - Main loop (UI pages): Queue...() calls and the Set...() / ...Grid() setters.
@@ -32,6 +37,7 @@
 #include "clockManager.h"
 #include "OptionsManager.h"
 #include "LoopCore.h"
+#include "Layers.h"
 
 static_assert(looper::kUnitsPerTick == kTimelineUnitsPerTick,
               "looper and clock timeline units must match");
@@ -50,6 +56,7 @@ static const int8_t kWhiteKeys[15] = {15, 8, 9, 10, 11, 16, 17, 18, 19, 20, 24, 
 static const int8_t kBlackKeys[10] = {7, 12, 13, 14, 21, 22, 23, 29, 30, 31};
 static const int8_t kBlackFirst    = 7;  // leftmost black key: back
 static const int8_t kBlackLast     = 31; // rightmost black key: forward
+static const int8_t kLayerKey[2]   = {29, 30}; // 3rd / 2nd from the right: layer 1 / 2 view
 
 static inline bool IsBlackKey(int id)
 {
@@ -69,6 +76,18 @@ static inline int WhiteIndex(int id)
 }
 } // namespace looper_ui
 
+/** The shift menu, which keeps each layer's knob values and the pending bank. The
+ *  normal page reaches it through the looper. */
+class LayerSwitcher
+{
+  public:
+    /** Show and edit another layer of an engine (the knobs follow it). */
+    virtual void SwitchLayer(uint8_t engine, int layer) = 0;
+    /** A sample of the engine is about to be triggered: apply a bank picked in the
+     *  step view that was waiting for that. */
+    virtual void ApplyPendingBank(uint8_t engine) = 0;
+};
+
 struct LooperInput
 {
     enum class Type : uint8_t
@@ -79,7 +98,7 @@ struct LooperInput
         STEP_NAV,
     };
     Type    type;
-    uint8_t engine;
+    uint8_t engine; // NOTE_ON / STEP_EDIT: engine code (engine | layer << 1)
     int8_t  key;
     int8_t  nn;
     uint8_t note;
@@ -135,6 +154,7 @@ class NoteLooper : public looper::Output
             c.SetRecordGrid(ActiveGridIndex());
         }
         was_running_[0] = was_running_[1] = false;
+        view_layer_[0] = view_layer_[1] = 0;
 
         chompi_down_ = chompi_candidate_ = chompi_other_ = false;
         loop_down_ = loop_shift_ = loop_clear_fired_ = false;
@@ -156,8 +176,9 @@ class NoteLooper : public looper::Output
             g = -1;
         for(auto &g : key_grid_)
             g = -1;
-        for(int k = 0; k < 32; k++)
-            slice_voice_[k] = static_cast<int16_t>(k);
+        for(int l = 0; l < kNumLayers; l++)
+            for(int k = 0; k < 32; k++)
+                slice_voice_[l][k] = static_cast<int16_t>(k);
         edit_ok_ = edit_erase_ = false;
 
         initialized_ = true;
@@ -168,16 +189,54 @@ class NoteLooper : public looper::Output
      *  to it with sound = true instead of starting / stopping the engines themselves. */
     bool SoundsLiveNotes() const { return initialized_; }
 
+    // ------------- layers (main loop) -------------
+
+    /** The shift menu, which handles layer switches and pending banks. */
+    void SetLayerSwitcher(LayerSwitcher *s) { switcher_ = s; }
+
+    /** The layer in view of an engine (0 or 1): new notes go to it, the step view
+     *  shows it, the knobs edit it. */
+    int ViewLayer(uint8_t engine) const { return view_layer_[engine & 1]; }
+
+    /** Set by the shift menu when it switches layers. */
+    void SetViewLayer(uint8_t engine, int layer)
+    {
+        view_layer_[engine & 1] = layer > 0 ? 1 : 0;
+        view_tick_              = 0; // redraw the step view now
+    }
+
+    /** The view keys: ask the shift menu to switch (it moves the knob values too). */
+    void RequestViewLayer(uint8_t engine, int layer)
+    {
+        if(switcher_)
+            switcher_->SwitchLayer(engine, layer);
+    }
+
+    /** About to trigger a sample on an engine: a bank waiting in the step view
+     *  takes over the layer in view first. */
+    void ApplyPendingBank(uint8_t engine)
+    {
+        if(switcher_)
+            switcher_->ApplyPendingBank(engine);
+    }
+
+    /** Does a layer of an engine have notes in its loop? */
+    bool LayerHasNotes(uint8_t engine, int layer) const
+    {
+        return core_[engine & 1].HasNotesIn(Code(engine, layer), -looper::kMaxLength, 2 * looper::kMaxLength);
+    }
+
     // ------------- main loop side (UI pages) -------------
 
-    /** A key press. nn / note: the pitch to play, with the Chroma transpose already
-     *  applied (the note is recorded at that pitch). In Slice, nn is the slice + 1
-     *  (0 = whatever the key plays now). sound: the looper sounds it (and stops it
-     *  on the release); otherwise it's only recorded (something else is sounding it). */
+    /** A key press, on the layer in view of its engine. nn / note: the pitch to
+     *  play, with the Chroma transpose already applied (the note is recorded at that
+     *  pitch). In Slice, nn is the slice + 1 (0 = whatever the key plays now).
+     *  sound: the looper sounds it (and stops it on the release); otherwise it's
+     *  only recorded (something else is sounding it). */
     void QueueNoteOn(uint8_t engine, int key, float nn, uint8_t note, bool sound)
     {
         LooperInput in{LooperInput::Type::NOTE_ON,
-                       engine,
+                       ViewCode(engine),
                        static_cast<int8_t>(key),
                        static_cast<int8_t>(nn),
                        note,
@@ -194,12 +253,12 @@ class NoteLooper : public looper::Output
 
     /** Step view: a step key was pressed. One call per note to place (a chord is
      *  several calls with the same step, first = true on the first). nn / note as
-     *  for QueueNoteOn. If the step already has notes of this engine, the press
-     *  erases them instead. */
+     *  for QueueNoteOn; placed on the layer in view. If the step already has notes
+     *  of that layer, the press erases them instead. */
     void QueueStepEdit(uint8_t engine, int step, int key, float nn, uint8_t note, bool first)
     {
         LooperInput in{LooperInput::Type::STEP_EDIT,
-                       engine,
+                       ViewCode(engine),
                        static_cast<int8_t>(key),
                        static_cast<int8_t>(nn),
                        note,
@@ -309,10 +368,10 @@ class NoteLooper : public looper::Output
     // ------------- step view (main loop reads, audio callback writes) -------------
     //
     // The 15 white keys show 15 consecutive steps of the current quantize grid
-    // (1/16 when the grid is off) of the current engine's loop, starting at
-    // view_start_. The end black keys slide the window: by the hidden part of the
-    // current bar (green), to the next or previous bar (purple), or past the loop's
-    // end into new dormant bars (red).
+    // (1/16 when the grid is off) of the current engine's loop, layer in view,
+    // starting at view_start_. The end black keys slide the window: by the hidden
+    // part of the current bar (green), to the next or previous bar (purple), or
+    // past the loop's end into new dormant bars (red).
 
     /** Which engine the UI is on: the gestures, the step view and the Loop LED
      *  follow it. */
@@ -331,7 +390,7 @@ class NoteLooper : public looper::Output
     /** Steps shown: always the 15 white keys. */
     int ViewSteps() const { return kViewSteps; }
 
-    /** Bit i: a note of the view engine starts in step i of the window. */
+    /** Bit i: a note of the view engine / layer starts in step i of the window. */
     uint32_t StepMask() const { return view_mask_; }
     /** Grid (index into kGridUnits) of the note(s) starting in step i, -1 if none. */
     int StepGridAt(int i) const { return i >= 0 && i < kViewSteps ? view_grid_[i] : -1; }
@@ -352,17 +411,17 @@ class NoteLooper : public looper::Output
 
     // ------------- audio callback side -------------
 
-    /** A MIDI note in, for the engine it's played on. sound: the looper sounds it
-     *  (and stops it on the note-off); otherwise it's only recorded. */
+    /** A MIDI note in, for the engine it's played on (layer in view). sound: the
+     *  looper sounds it (and stops it on the note-off); otherwise it's only recorded. */
     void MidiNoteOn(uint8_t engine, int key, float nn, uint8_t note, bool sound)
     {
         if(initialized_)
-            core_[engine > 1 ? 1 : engine].NoteOn(engine,
-                                                  static_cast<int8_t>(key),
-                                                  static_cast<int8_t>(nn),
-                                                  note,
-                                                  true,
-                                                  sound);
+            core_[engine & 1].NoteOn(ViewCode(engine),
+                                     static_cast<int8_t>(key),
+                                     static_cast<int8_t>(nn),
+                                     note,
+                                     true,
+                                     sound);
     }
 
     /** A MIDI note off. Returns true if the looper is sounding that note and stops
@@ -622,22 +681,23 @@ class NoteLooper : public looper::Output
     bool          HasLoop() const { return Core().HasLoop(); }
     bool          IsFull() const { return Core().IsFull(); }
 
-    /** Grid of the looped note last started on an engine voice / key id (0-39), or
-     *  -1 if that key was last played by hand. For the key LEDs. */
+    /** Grid of the looped note last started on an engine voice / key id (0-39) of the
+     *  layer in view, or -1 if that key was last played by hand. For the key LEDs. */
     int KeyGrid(int key) const { return key >= 0 && key < kNumKeyIds ? key_grid_[key] : -1; }
 
     // ------------- looper::Output -------------
 
     void LoopNoteOn(const looper::Event &e) override
     {
-        const uint8_t eng = e.engine > 1 ? 1 : e.engine;
-        const int     v   = StartVoice(eng, e.key, e.nn, e.note);
+        const uint8_t eng   = e.engine & 1;
+        const int     layer = (e.engine >> 1) & 1;
+        const int     v     = StartVoice(eng, layer, e.key, e.nn, e.note);
         engines_[eng]->request_fifo.PushBack(KeyRequest(KeyRequest::Type::START,
                                                         static_cast<float>(e.nn),
-                                                        v,
+                                                        v + kLayerKeyOffset * layer,
                                                         127.f,
                                                         KeyRequest::Source::SEQUENCER));
-        if(v >= 0 && v < kNumKeyIds)
+        if(v >= 0 && v < kNumKeyIds && layer == view_layer_[eng])
             key_grid_[v] = static_cast<int8_t>(e.grid);
         if(!(e.flags & looper::kFlagFromMidi))
             hw_->queueMidiNote(midi_ch_[eng], e.note, 127, NoteOn);
@@ -645,10 +705,11 @@ class NoteLooper : public looper::Output
 
     void LoopNoteOff(uint8_t engine, int8_t key, uint8_t note, bool from_midi) override
     {
-        const uint8_t eng = engine > 1 ? 1 : engine;
+        const uint8_t eng   = engine & 1;
+        const int     layer = (engine >> 1) & 1;
         engines_[eng]->request_fifo.PushBack(KeyRequest(KeyRequest::Type::STOP,
                                                         0.f,
-                                                        VoiceOf(eng, key, note),
+                                                        VoiceOf(eng, layer, key, note) + kLayerKeyOffset * layer,
                                                         127.f,
                                                         KeyRequest::Source::SEQUENCER));
         if(!from_midi)
@@ -660,14 +721,15 @@ class NoteLooper : public looper::Output
      *  loop (SEQUENCER) wants it, so a looped note ending can't cut a held key. */
     void LiveNoteOn(const looper::Event &e) override
     {
-        const uint8_t eng = e.engine > 1 ? 1 : e.engine;
-        const int     v   = StartVoice(eng, e.key, e.nn, e.note);
+        const uint8_t eng   = e.engine & 1;
+        const int     layer = (e.engine >> 1) & 1;
+        const int     v     = StartVoice(eng, layer, e.key, e.nn, e.note);
         engines_[eng]->request_fifo.PushBack(KeyRequest(KeyRequest::Type::START,
                                                         static_cast<float>(e.nn),
-                                                        v,
+                                                        v + kLayerKeyOffset * layer,
                                                         127.f,
                                                         KeyRequest::Source::USER));
-        if(v >= 0 && v < kNumKeyIds)
+        if(v >= 0 && v < kNumKeyIds && layer == view_layer_[eng])
             key_grid_[v] = -1; // played by hand: white
         if(!(e.flags & looper::kFlagFromMidi))
             hw_->queueMidiNote(midi_ch_[eng], e.note, 127, NoteOn);
@@ -675,10 +737,11 @@ class NoteLooper : public looper::Output
 
     void LiveNoteOff(const looper::Event &e) override
     {
-        const uint8_t eng = e.engine > 1 ? 1 : e.engine;
+        const uint8_t eng   = e.engine & 1;
+        const int     layer = (e.engine >> 1) & 1;
         engines_[eng]->request_fifo.PushBack(KeyRequest(KeyRequest::Type::STOP,
                                                         static_cast<float>(e.nn),
-                                                        VoiceOf(eng, e.key, e.note),
+                                                        VoiceOf(eng, layer, e.key, e.note) + kLayerKeyOffset * layer,
                                                         127.f,
                                                         KeyRequest::Source::USER));
         if(!(e.flags & looper::kFlagFromMidi))
@@ -688,6 +751,13 @@ class NoteLooper : public looper::Output
   private:
     static constexpr int kLowestKeyNote  = 48; // MIDI note of key 1 (C3) in Chroma
     static constexpr int kHighestKeyNote = 72; // MIDI note of key 15 (C5)
+
+    /** Engine code: an engine and one of its layers, as the loops store it. */
+    static uint8_t Code(uint8_t engine, int layer)
+    {
+        return static_cast<uint8_t>((engine & 1) | ((layer & 1) << 1));
+    }
+    uint8_t ViewCode(uint8_t engine) const { return Code(engine, view_layer_[engine & 1]); }
 
     /** The current engine's loop, and the other one. */
     looper::LoopCore       &Core() { return core_[view_engine_ & 1]; }
@@ -743,10 +813,11 @@ class NoteLooper : public looper::Output
         return semis < 0 ? -s : s;
     }
 
-    /** The engine voice for a note: the key that plays it right now, so that key's
-     *  LED lights. Chroma: the key that plays this pitch at the current transpose.
-     *  Slice: the key that plays this slice at the current slot window. A pitch /
-     *  slice no key reaches right now gets a voice id of its own (no LED). */
+    /** The engine voice for a note (without the layer offset): the key that plays it
+     *  right now, so that key's LED lights. Chroma: the key that plays this pitch at
+     *  the current transpose. Slice: the key that plays this slice at the current slot
+     *  window. A pitch / slice no key reaches right now gets a voice id of its own
+     *  (no LED). */
     int VoiceForNote(uint8_t engine, int8_t key, int8_t nn, uint8_t note) const
     {
         if(engine != 0)
@@ -774,22 +845,22 @@ class NoteLooper : public looper::Output
     }
 
     /** Pick the voice for a note that starts now, and remember it for its note-off
-     *  (the transpose or slot window may change in between). */
-    int StartVoice(uint8_t engine, int8_t key, int8_t nn, uint8_t note)
+     *  (the transpose or slot window may change in between). Per layer. */
+    int StartVoice(uint8_t engine, int layer, int8_t key, int8_t nn, uint8_t note)
     {
         const int v = VoiceForNote(engine, key, nn, note);
         if(engine == 0)
-            chroma_voice_[note & 127] = static_cast<int16_t>(v);
+            chroma_voice_[layer][note & 127] = static_cast<int16_t>(v);
         else if(key >= 0 && key < 32)
-            slice_voice_[key] = static_cast<int16_t>(v);
+            slice_voice_[layer][key] = static_cast<int16_t>(v);
         return v;
     }
 
-    int VoiceOf(uint8_t engine, int8_t key, uint8_t note) const
+    int VoiceOf(uint8_t engine, int layer, int8_t key, uint8_t note) const
     {
         if(engine == 0)
-            return chroma_voice_[note & 127];
-        return key >= 0 && key < 32 ? slice_voice_[key] : key;
+            return chroma_voice_[layer][note & 127];
+        return key >= 0 && key < 32 ? slice_voice_[layer][key] : key;
     }
 
     /** options.json grid value (notes per whole note, 0 = off) -> grid index */
@@ -1055,7 +1126,8 @@ class NoteLooper : public looper::Output
             play_in_view_ = false;
         }
 
-        const looper::LoopCore &c = Core();
+        const looper::LoopCore &c    = Core();
+        const uint8_t           code = ViewCode(view_engine_);
         const int32_t g   = ViewGridUnits();
         const int32_t w   = kViewSteps * g;
         const bool    has = HasPlayhead(c);
@@ -1081,7 +1153,7 @@ class NoteLooper : public looper::Output
         for(int i = 0; i < kViewSteps; i++)
         {
             const int32_t from = view_start_ + i * g;
-            const int grid = has ? c.StepGrid(view_engine_ & 1, from, from + g) : -1;
+            const int grid = has ? c.StepGrid(code, from, from + g) : -1;
             view_grid_[i]  = static_cast<int8_t>(grid);
             if(grid >= 0)
                 mask |= 1u << i;
@@ -1093,7 +1165,7 @@ class NoteLooper : public looper::Output
     }
 
     /** One step of a step press (several for a chord, first = the first), in the
-     *  loop of the engine the note belongs to. */
+     *  loop of the engine the note belongs to, on its layer. */
     void StepEdit(const LooperInput &in)
     {
         looper::LoopCore &c    = core_[in.engine & 1];
@@ -1126,75 +1198,5 @@ class NoteLooper : public looper::Output
 
     looper::LoopCore core_[2]; // one loop per engine: [0] Chroma, [1] Slice
     bool             was_running_[2];
-
-    BaseEngine       **engines_ = nullptr;
-    chompi::Hardware  *hw_      = nullptr;
-    clockManager      *cm_      = nullptr;
-
-    daisy::FIFO<LooperInput, 64> input_fifo_;
-
-    uint8_t midi_ch_[2];
-    bool    transport_out_;
-    bool    initialized_ = false;
-
-    // quantize grid: set from the UI (main loop), read in the audio callback
-    volatile int8_t grid_home_   = looper::kGridSixteenth;
-    volatile int8_t grid_offset_ = 0;
-    uint32_t        grid_changed_ms_ = 0;
-    bool            grid_shown_      = false;
-
-    // bar phase for the LEDs: set in the audio callback, read by the UI (main loop)
-    volatile int32_t bar_phase_          = 0;
-    uint32_t         clock_origin_units_ = 0; // timeline position the clock last started at
-
-    // Chroma key transpose: set from the UI (main loop), read in the audio callback
-    volatile int8_t transpose_      = 0; // semitones
-    int             transpose_step_ = 0; // knob steps from 0
-    int             knob_turns_     = 0; // detents toward the next step
-    int16_t         chroma_voice_[128] = {}; // engine voice used for each Chroma note
-    volatile int8_t key_grid_[kNumKeyIds];   // grid of the note on each key id, -1 = by hand
-
-    // Slice slot window (set from the UI), and the voice each Slice key's note uses
-    volatile int8_t slice_offset_;
-    int16_t         slice_voice_[32];
-
-    // CHOMPI key gesture
-    bool     chompi_down_;
-    bool     chompi_shift_;
-    bool     chompi_candidate_;
-    bool     chompi_other_;
-    uint32_t chompi_press_ms_;
-    uint32_t chompi_press_pos_;
-
-    // Loop key gesture
-    bool     loop_down_;
-    bool     loop_shift_;
-    bool     loop_clear_fired_;
-    uint32_t loop_press_ms_;
-
-    // Play key, and the Play + Loop view gesture
-    bool     play_down_;
-    bool     play_tap_ok_;  // release toggles the transport
-    bool     view_armed_;   // Play and Loop both down
-    bool     view_fired_;   // this hold already switched views
-    uint32_t view_press_ms_;
-
-    // step view: written in the audio callback, read by the UI
-    volatile bool     step_view_;
-    volatile uint8_t  view_engine_ = 0; // the engine the UI is on
-    uint8_t           view_core_;       // the loop the step view last showed
-    volatile uint32_t selected_;        // keys whose notes a step press places (bit = SwId)
-    uint32_t          swallowed_;       // keys taken while Play + Loop are held
-    uint8_t           view_tick_;
-    int32_t           view_start_;      // loop position of the window's first step
-    volatile uint32_t view_mask_;
-    volatile int8_t   view_grid_[kViewSteps]; // grid of each step's note(s), -1 = none
-    volatile int8_t   view_play_;
-    int               view_active_steps_; // steps of the window inside the editable range
-    volatile Nav      nav_fwd_;
-    volatile Nav      nav_back_;
-    uint32_t          nav_ms_;            // last nav press
-    bool              play_in_view_;      // the playhead was inside the window last update
-    bool              edit_ok_;           // current press: within the editable range
-    bool              edit_erase_;        // current press: erasing rather than adding
-};
+    LayerSwitcher   *switcher_ = nullptr;
+    volatile uint8_t view_layer_[2]; // layer in

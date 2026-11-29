@@ -130,14 +130,35 @@ namespace chompi
 
     static const uint8_t knob_num_pages[6] = {3, 2, 2, 2, 1, 2};
 
-    /** U5: one colour per quantize grid, used for notes (both views), the left
-     *  tempo light, and the grid display. Red is reserved for the playhead.
+    /** LAYERS: does an engine's layer have a bank? (Layer 1 always does once the
+     *  card has loaded.) */
+    static inline bool EngineLayerAssigned(BaseEngine **engines, size_t eng, int layer)
+    {
+        if (eng == CHROMATIC) {
+            return static_cast<sampleEngine *>(engines[CHROMATIC])->layerAssigned(layer);
+        }
+        return static_cast<sliceEngine *>(engines[SLICE])->layerAssigned(layer);
+    }
+
+    /** LAYERS: which layer an engine's setting functions act on (the layer in view). */
+    static inline void EngineSetEditLayer(BaseEngine **engines, size_t eng, int layer)
+    {
+        if (eng == CHROMATIC) {
+            static_cast<sampleEngine *>(engines[CHROMATIC])->setEditLayer(layer);
+        }
+        else {
+            static_cast<sliceEngine *>(engines[SLICE])->setEditLayer(layer);
+        }
+    }
+
+    /** One colour per quantize grid, used for notes (both views), the left tempo
+     *  light, and the grid display. Red is reserved for the playhead.
      *  1/4   1/4T  1/8   1/8T    1/16   1/16T  1/32    1/32T   off */
     static const float *kGridColor[looper::kNumGrids]
         = {green, teal, blue, purple, white, pink, orange, yellow, white};
     static const float kGridLevel[looper::kNumGrids] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, .3f};
 
-    /** U5: colour of a grid, scaled by level, into r g b. Out-of-range grid = off. */
+    /** Colour of a grid, scaled by level, into r g b. Out-of-range grid = off. */
     static void GridColor(int grid, float level, float &r, float &g, float &b)
     {
         if (grid < 0 || grid >= looper::kNumGrids) {
@@ -202,19 +223,21 @@ namespace chompi
                 level *= LooperPulse(bar % units, units, .25f);
             }
             float r, gg, b;
-            GridColor(g, level, r, gg, b); // U5
+            GridColor(g, level, r, gg, b);
             SetSmtLedFloat(led_map[static_cast<int>(grid_keys[g])], r, gg, b);
         }
         return true;
     }
 
-    /** U5: the step view. The 15 white keys are a window of 15 steps: a note lights
-     *  its key in the colour of the grid it was quantized to, the playhead is red
-     *  (and wins), everything else is dark. The end black keys show what pressing
-     *  them does: green = reveal the rest of this bar, purple = next / previous bar,
-     *  red = append dormant bars. The middle black keys are dark (reserved).
+    /** The step view. The 15 white keys are a window of 15 steps: a note lights its
+     *  key in the colour of the grid it was quantized to, the playhead is red (and
+     *  wins), everything else is dark. The end black keys show what pressing them
+     *  does: green = reveal the rest of this bar, purple = next / previous bar,
+     *  red = append dormant bars. LAYERS: the 3rd / 2nd black keys from the right are
+     *  the two layers: the one in view white, the other dim white if it has a bank,
+     *  dark if not. The other middle black keys are dark (reserved).
      *  Returns false and draws nothing when the step view is off. */
-    static bool DrawLooperSteps(const NoteLooper *lp)
+    static bool DrawLooperSteps(const NoteLooper *lp, int view_layer, bool other_assigned)
     {
         if (!lp || !lp->InStepView()) {
             return false;
@@ -249,6 +272,16 @@ namespace chompi
             }
             if (c) {
                 SetSmtLedFloat(led_map[nav_keys[k]], c[0], c[1], c[2]);
+            }
+        }
+        // LAYERS: the layer keys
+        for (int l = 0; l < kNumLayers; l++) {
+            const int led = led_map[looper_ui::kLayerKey[l]];
+            if (l == view_layer) {
+                SetSmtLedFloat(led, 1.f, 1.f, 1.f);
+            }
+            else if (other_assigned) {
+                SetSmtLedFloat(led, .2f, .2f, .2f);
             }
         }
         return true;
@@ -373,7 +406,7 @@ namespace chompi
             for(size_t i = 7; i < (25 + 7); i++)
             {
                 if (arpSeq_->isKeyPlaying(i) || (arpSeq_->isRestPlaying(i) && arpSeq_->getPlay(1) && fx_->getEngine() == SLICE)) {
-                    // U5: a looped note lights its key in its grid's colour; a key you're
+                    // a looped note lights its key in its grid's colour; a key you're
                     // playing is white
                     const int grid = looper_ ? looper_->KeyGrid(i) : -1;
                     if (grid >= 0) {
@@ -405,7 +438,7 @@ namespace chompi
                 }
             }
 
-            // U5: Slice key mode: the end black keys slide the 15 keys over the 16
+            // Slice key mode: the end black keys slide the 15 keys over the 16
             // slices; the one that still has somewhere to go lights dim purple
             if (fx_->getEngine() == SLICE && !(looper_ && looper_->InStepView())) {
                 const int off = SliceOffset();
@@ -418,8 +451,12 @@ namespace chompi
                 }
             }
 
-            // LOOPER: step view (replaces the key display while it's on)
-            DrawLooperSteps(looper_);
+            // step view (replaces the key display while it's on)
+            if (looper_) {
+                const size_t eng = fx_->getEngine();
+                const int view_layer = looper_->ViewLayer(eng);
+                DrawLooperSteps(looper_, view_layer, EngineLayerAssigned(engines_, eng, view_layer ^ 1));
+            }
 
             // =========   encoders   =========
             for (int i = 0; i < 6; i++)
@@ -528,10 +565,10 @@ namespace chompi
                         SetPthLedFloat(6, leds_[3], leds_[4], leds_[5]);
                     }
                     else {
-                        // U5: the right light is the beat and is always green; the left
+                        // the right light is the beat and is always green; the left
                         // light is the quantize grid, in the grid's colour (green at
                         // 1/4, when it pulses at the same rate). Running: both pulse.
-                        // Stopped: both dim. The tempo gradient is gone.
+                        // Stopped: both dim.
                         float leds_[6]; // left LED, then right LED
                         const int grid = looper_ ? looper_->ActiveGridIndex() : looper::kGridSixteenth;
                         GridColor(grid, 1.f, leds_[0], leds_[1], leds_[2]);
@@ -866,15 +903,24 @@ namespace chompi
             {
                 const bool is_nav_key = buttonID == looper_ui::kBlackFirst || buttonID == looper_ui::kBlackLast;
 
-                // U5: in the step view the keys edit the loop instead of playing:
-                // white keys are steps, the end black keys slide the window, the
-                // middle black keys are reserved. A key that was already sounding
-                // when the view opened is still released below.
+                // In the step view the keys edit the loop instead of playing: white
+                // keys are steps, the end black keys slide the window, the layer keys
+                // switch layers (LAYERS), the other black keys are reserved. A key
+                // that was already sounding when the view opened is still released
+                // below.
                 if (looper_ && looper_->InStepView()) {
                     if (rising) {
                         if (!isRetriggering) {
+                            const size_t eng = fx_->getEngine();
                             if (is_nav_key) {
                                 looper_->QueueStepNav(buttonID == looper_ui::kBlackLast ? 1 : -1);
+                            }
+                            else if (buttonID == looper_ui::kLayerKey[0] || buttonID == looper_ui::kLayerKey[1]) {
+                                // LAYERS: switch to a layer that has a bank
+                                const int target = buttonID == looper_ui::kLayerKey[1] ? 1 : 0;
+                                if (target != looper_->ViewLayer(eng) && EngineLayerAssigned(engines_, eng, target)) {
+                                    looper_->RequestViewLayer(eng, target);
+                                }
                             }
                             else if (!looper_ui::IsBlackKey(buttonID)) {
                                 StepPress(buttonID);
@@ -886,7 +932,7 @@ namespace chompi
                         break; // this press never started a note
                     }
                 }
-                // U5: Slice key mode: the end black keys slide the keyboard over the
+                // Slice key mode: the end black keys slide the keyboard over the
                 // 16 slices instead of playing (they never played anything in Slice)
                 else if (fx_->getEngine() == SLICE && is_nav_key) {
                     if (rising && !isRetriggering) {
@@ -895,9 +941,15 @@ namespace chompi
                     break;
                 }
 
+                // LAYERS: a bank picked in the step view takes over the layer in view
+                // when you next trigger a sample, before this note sounds
+                if (rising && !isRetriggering && looper_) {
+                    looper_->ApplyPendingBank(fx_->getEngine());
+                }
+
                 // LOOPER: in Chroma the pitch knob transposes the keys (NoteLooper):
                 // a key plays, records and sends its note plus the transpose.
-                // U5: in Slice, nn names the slice (slice + 1) so a recorded note keeps
+                // In Slice, nn names the slice (slice + 1) so a recorded note keeps
                 // its slice whatever the slot window does later.
                 const int transpose = (fx_->getEngine() == CHROMATIC && looper_) ? looper_->Transpose() : 0;
                 const float transpose_nn = fx_->getEngine() == CHROMATIC
@@ -1158,7 +1210,7 @@ namespace chompi
         inline void SetInitIgnore(bool ignore) { init_ignore = ignore; }
 
     private:
-        /** U5: the Slice engine (engines_[SLICE] is a sliceEngine, see chompi_main) */
+        /** The Slice engine (engines_[SLICE] is a sliceEngine, see chompi_main) */
         sliceEngine *Slice() { return static_cast<sliceEngine *>(engines_[SLICE]); }
         int SliceOffset() { return Slice()->getSliceOffset(); }
         void SetSliceOffset(int off)
@@ -1169,7 +1221,7 @@ namespace chompi
             }
         }
 
-        /** U5: the nn a Slice key sends: its slice + 1 at the current window, or 0 for
+        /** The nn a Slice key sends: its slice + 1 at the current window, or 0 for
          *  a key that plays no slice (so the engine ignores it as before). */
         float SliceNn(int key)
         {
@@ -1183,7 +1235,8 @@ namespace chompi
          *  that step, or clear the step if it already has notes (NoteLooper decides).
          *  With no selection, a random white key's note is placed. Chroma notes take
          *  the current transpose, as a key press would; Slice notes take their slice
-         *  at the current window. */
+         *  at the current window. LAYERS: on the layer in view; a pending bank takes
+         *  over that layer first. */
         void StepPress(uint16_t buttonID)
         {
             const int step = looper_->StepIndexOfKey(buttonID);
@@ -1191,6 +1244,7 @@ namespace chompi
                 return; // not a step key
             }
             const uint8_t eng = fx_->getEngine();
+            looper_->ApplyPendingBank(eng); // LAYERS
             const int transpose = eng == CHROMATIC ? looper_->Transpose() : 0;
             uint32_t sel = looper_->SelectedKeys();
             if (eng == SLICE) {
