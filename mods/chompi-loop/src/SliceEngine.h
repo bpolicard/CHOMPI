@@ -668,4 +668,4 @@ class sliceEngine : public BaseEngine {
     size_t window_end_;
 
     float stored_release_;
-};
+};  
