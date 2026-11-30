@@ -4,8 +4,15 @@
  *
  *  Each engine has its own loop (a LoopCore each): its own length, overdub, undo
  *  and dormant bars. The CHOMPI / Loop gestures and the step view act on the engine
- *  the UI is on. Play (and MIDI Start / Stop) drives both, and when one loop starts
- *  by itself (its first note) the other starts with it, so their downbeats line up.
+ *  the UI is on.
+ *
+ *  Song time: one position that counts from Play. The loop that was playing first is
+ *  the reference: its beat 1 is song time 0. The other loop keeps an offset: where
+ *  its beat 1 falls inside the reference loop. On Play the reference starts from its
+ *  top and the other loop enters at its offset, from its own top; after that both
+ *  loop freely. A loop started while the reference plays snaps its beat 1 to the
+ *  nearest beat of song time. Play tap: both engines. Play held for a second: only
+ *  the engine you're on.
  *
  *  Layers: each engine plays up to two sample banks at once. A note's layer travels
  *  in its engine code (engine | layer << 1), so the loops keep each layer's notes
@@ -113,6 +120,7 @@ class NoteLooper : public looper::Output
     static constexpr uint32_t kTapMaxMs       = 400;  // longer than this isn't a tap
     static constexpr uint32_t kClearHoldMs    = 1000; // shift + hold Loop
     static constexpr uint32_t kViewHoldMs     = 1000; // Play + Loop: step view
+    static constexpr uint32_t kPlayHoldMs     = 1000; // Play held alone: just this engine
     static constexpr uint32_t kGridShowMs     = 1500; // grid display after a change
     static constexpr uint32_t kNavHoldMs      = 1500; // no playhead-follow after a nav press
     static constexpr int      kViewSteps      = 15;   // the white keys
@@ -153,12 +161,22 @@ class NoteLooper : public looper::Output
             c.SetLiveQuantize(options->loop_live_quantize);
             c.SetRecordGrid(ActiveGridIndex());
         }
-        was_running_[0] = was_running_[1] = false;
         view_layer_[0] = view_layer_[1] = 0;
+
+        // song time
+        song_          = 0;
+        song_running_  = false;
+        song_have_tl_  = false;
+        song_last_tl_  = 0;
+        ref_           = -1;
+        ref_len_       = 0;
+        offset_[0] = offset_[1] = 0;
+        had_loop_[0] = had_loop_[1] = false;
 
         chompi_down_ = chompi_candidate_ = chompi_other_ = false;
         loop_down_ = loop_shift_ = loop_clear_fired_ = false;
         play_down_ = play_tap_ok_ = view_armed_ = view_fired_ = false;
+        play_press_ms_     = 0;
         step_view_         = false;
         selected_          = 0;
         swallowed_         = 0;
@@ -318,8 +336,9 @@ class NoteLooper : public looper::Output
     }
 
     /** Where we are within the bar (0 .. kUnitsPerBar - 1), for the tempo and grid
-     *  LEDs. Follows the current engine's loop, then the other engine's, then the
-     *  clock since it was started. Updated once per audio block. */
+     *  LEDs. Follows the current engine's loop if it's playing, then the other
+     *  engine's, then song time, then the clock since it was started. Updated once
+     *  per audio block. */
     int32_t BarPhaseUnits() const { return bar_phase_; }
 
     // ------------- Chroma key transpose (main loop) -------------
@@ -441,14 +460,14 @@ class NoteLooper : public looper::Output
     {
         if(!initialized_)
             return;
-        // The downbeat is the first clock tick after Start: hold the loops' positions
-        // back by the time remaining until that tick.
+        // The downbeat is the first clock tick after Start: song time begins that
+        // far in the future (negative now), and the loops count down to it.
         const uint32_t units = cm_->getTimelineUnits();
         const uint32_t into  = units % kTimelineUnitsPerTick;
-        const int32_t  pos   = -static_cast<int32_t>(kTimelineUnitsPerTick - into);
-        core_[0].Start(pos);
-        core_[1].Start(pos);
-        RememberRunning();
+        song_                = -static_cast<int32_t>(kTimelineUnitsPerTick - into);
+        song_running_        = true;
+        StartAtSong(0);
+        StartAtSong(1);
     }
     void ExternalStop()
     {
@@ -456,7 +475,7 @@ class NoteLooper : public looper::Output
             return;
         core_[0].Stop();
         core_[1].Stop();
-        RememberRunning();
+        song_running_ = false;
     }
 
     /** CHOMPI key edge.
@@ -520,17 +539,19 @@ class NoteLooper : public looper::Output
         }
     }
 
-    /** Play key edge. A tap (released with nothing else involved) starts / stops the
-     *  transport on the release; held together with Loop for a second it toggles the
-     *  step view instead. Ignored in the shift menu. */
+    /** Play key edge. A tap (released within a second, with nothing else involved)
+     *  starts / stops both engines on the release. Held alone for a second it starts /
+     *  stops only the engine you're on; held together with Loop for a second it
+     *  toggles the step view instead. Ignored in the shift menu. */
     void OnPlayKey(bool pressed)
     {
         if(!initialized_)
             return;
         if(pressed)
         {
-            play_down_   = true;
-            play_tap_ok_ = !(chompi_down_ && chompi_shift_);
+            play_down_     = true;
+            play_tap_ok_   = !(chompi_down_ && chompi_shift_);
+            play_press_ms_ = daisy::System::GetNow();
             if(loop_down_ && !loop_shift_)
                 StartViewHold();
         }
@@ -586,12 +607,33 @@ class NoteLooper : public looper::Output
         const uint32_t timeline = cm_->getTimelineUnits();
         const uint32_t now_ms   = daisy::System::GetNow();
         const uint32_t now_us   = daisy::System::GetUs();
-        const int32_t  beat_ph  = cm_->getBeatPhaseUnits();
-        for(auto &c : core_)
+
+        // song time follows the same timeline as the loops
+        if(song_have_tl_)
         {
-            c.SetSyncInfo(sync, beat_ph);
-            c.SetRecordGrid(ActiveGridIndex());
-            c.Process(timeline, now_us);
+            const int32_t d = static_cast<int32_t>(timeline - song_last_tl_);
+            if(d > 0)
+            {
+                song_last_tl_ = timeline;
+                if(song_running_)
+                    song_ += d > looper::kUnitsPerBar ? looper::kUnitsPerBar : d;
+            }
+        }
+        else
+        {
+            song_last_tl_ = timeline;
+            song_have_tl_ = true;
+        }
+
+        // A new loop snaps its beat 1 to the nearest beat: of the MIDI clock, or of
+        // song time when it joins a reference loop that's playing.
+        const int32_t clock_ph = cm_->getBeatPhaseUnits();
+        for(int i = 0; i < 2; i++)
+        {
+            const bool join = song_running_ && ref_ >= 0 && ref_ != i && HasPlayhead(core_[ref_]);
+            core_[i].SetSyncInfo(sync || join, sync ? clock_ph : Mod(song_, looper::kUnitsPerBeat));
+            core_[i].SetRecordGrid(ActiveGridIndex());
+            core_[i].Process(timeline, now_us);
         }
 
         while(!input_fifo_.IsEmpty())
@@ -612,11 +654,10 @@ class NoteLooper : public looper::Output
             }
         }
 
-        // One loop started by itself (its first note, or a step-view edit with the
-        // transport stopped): start the other with it so their downbeats line up.
-        SyncTransport();
+        // loops that started or went away since the last block
+        TrackLoops();
 
-        // first note in free-clock mode: realign the clock's beat to it
+        // first note with nothing else playing (free clock): realign the clock's beat
         bool reset = core_[0].ConsumeClockResetRequest();
         reset      = core_[1].ConsumeClockResetRequest() || reset;
         if(reset)
@@ -627,22 +668,30 @@ class NoteLooper : public looper::Output
             clock_origin_units_ = timeline;
         }
 
-        // bar phase for the LEDs: the current engine's loop, the other one's, or the
-        // clock since it started
+        // bar phase for the LEDs: the current engine's loop, the other one's, song
+        // time, or the clock since it started
         {
             const looper::LoopCore *src = nullptr;
-            if(HasPlayhead(Core()))
+            if(HasPlayhead(Core()) && Core().IsRunning())
                 src = &Core();
-            else if(HasPlayhead(Other()))
+            else if(HasPlayhead(Other()) && Other().IsRunning())
                 src = &Other();
             int32_t p;
             if(src)
                 p = src->GetPosition();
+            else if(song_running_)
+                p = song_;
             else
                 p = static_cast<int32_t>(
                     timeline - (sync ? cm_->getSongOriginUnits() : clock_origin_units_));
-            p %= looper::kUnitsPerBar;
-            bar_phase_ = p < 0 ? p + looper::kUnitsPerBar : p;
+            bar_phase_ = Mod(p, looper::kUnitsPerBar);
+        }
+
+        // Play held alone for a second: just the engine you're on
+        if(play_down_ && play_tap_ok_ && !loop_down_ && now_ms - play_press_ms_ >= kPlayHoldMs)
+        {
+            play_tap_ok_ = false;
+            ToggleEngine(view_engine_ & 1);
         }
 
         // Play + Loop held for a second: switch views
@@ -671,11 +720,10 @@ class NoteLooper : public looper::Output
 
     // ------------- state for LEDs etc. -------------
 
-    /** The transport: either loop running. */
-    bool IsRunning() const
-    {
-        return initialized_ && (core_[0].IsRunning() || core_[1].IsRunning());
-    }
+    /** The transport: song time running (MIDI clock out follows it). */
+    bool IsRunning() const { return initialized_ && song_running_; }
+    /** Is this engine's loop playing (or counting down to its entry)? */
+    bool EngineRunning(uint8_t engine) const { return initialized_ && core_[engine & 1].IsRunning(); }
     /** The current engine's loop. */
     looper::State GetState() const { return Core().GetState(); }
     bool          HasLoop() const { return Core().HasLoop(); }
@@ -752,6 +800,12 @@ class NoteLooper : public looper::Output
     static constexpr int kLowestKeyNote  = 48; // MIDI note of key 1 (C3) in Chroma
     static constexpr int kHighestKeyNote = 72; // MIDI note of key 15 (C5)
 
+    static int32_t Mod(int32_t a, int32_t m)
+    {
+        int32_t r = a % m;
+        return r < 0 ? r + m : r;
+    }
+
     /** Engine code: an engine and one of its layers, as the loops store it. */
     static uint8_t Code(uint8_t engine, int layer)
     {
@@ -772,30 +826,179 @@ class NoteLooper : public looper::Output
                || st == looper::State::OVERDUB;
     }
 
-    void RememberRunning()
+    // ------------- song time -------------
+
+    /** Where an engine's beat 1 falls in song time, within the reference loop
+     *  (the reference's own offset is 0). */
+    int32_t Offset(int i) const
     {
-        was_running_[0] = core_[0].IsRunning();
-        was_running_[1] = core_[1].IsRunning();
+        if(i == ref_)
+            return 0;
+        return ref_len_ > 0 ? Mod(offset_[i], ref_len_) : offset_[i];
     }
 
-    /** If one loop has just started by itself while the other is stopped, start the
-     *  other too, from its top, at the same moment. (A loop's own start is beat 1,
-     *  so the downbeats line up; with MIDI clock, a first note played late lines up
-     *  to within that lateness.) */
-    void SyncTransport()
+    /** Start an engine where song time puts it. Its loop's position is song time
+     *  minus its offset: negative means its beat 1 is still to come in this
+     *  reference pass, so it counts down silently and enters on its beat. An engine
+     *  without a loop just runs, so its first notes follow the grid. */
+    void StartAtSong(int i)
     {
+        if(!HasPlayhead(core_[i]))
+        {
+            core_[i].Start();
+            return;
+        }
+        core_[i].StartAt(song_ - Offset(i));
+    }
+
+    /** Notice loops that began (a first note, or the step view creating one) or went
+     *  away (cleared, or the first take undone) since the last block. */
+    void TrackLoops()
+    {
+        if(ref_ >= 0 && core_[ref_].GetLength() > 0)
+            ref_len_ = core_[ref_].GetLength();
+
         for(int i = 0; i < 2; i++)
         {
-            looper::LoopCore &a = core_[i];
-            looper::LoopCore &b = core_[i ^ 1];
-            if(a.IsRunning() && !was_running_[i] && !b.IsRunning())
+            const bool has = HasPlayhead(core_[i]);
+            if(has && !had_loop_[i])
+                NewLoop(i);
+            else if(!has && had_loop_[i])
+                LoopGone(i);
+            had_loop_[i] = has;
+        }
+
+        // the transport runs: an engine without a loop runs with it
+        if(song_running_)
+            for(int i = 0; i < 2; i++)
+                if(!HasPlayhead(core_[i]) && !core_[i].IsRunning())
+                    core_[i].Start();
+    }
+
+    /** Engine i's loop just began. */
+    void NewLoop(int i)
+    {
+        const int o = i ^ 1;
+        if(song_running_ && ref_ == o && HasPlayhead(core_[o]))
+        {
+            // joining the reference: remember where our beat 1 falls in it
+            offset_[i] = song_ - core_[i].GetPosition();
+        }
+        else if(!song_running_ && HasPlayhead(core_[o]))
+        {
+            // the transport starts with this new loop, and the other engine's loop
+            // (the reference) starts with it from its top
+            ref_         = o;
+            offset_[o]   = 0;
+            offset_[i]   = 0;
+            song_        = core_[i].GetPosition();
+            song_running_ = true;
+            if(core_[o].GetLength() > 0)
+                ref_len_ = core_[o].GetLength();
+            StartAtSong(o);
+        }
+        else
+        {
+            // nothing else: this loop is the reference, its beat 1 is song time 0
+            ref_          = i;
+            offset_[i]    = 0;
+            song_         = core_[i].GetPosition();
+            song_running_ = true;
+        }
+    }
+
+    /** Engine i's loop went away. If it was the reference, the other loop becomes
+     *  the reference, and song time shifts so that nothing you hear jumps. */
+    void LoopGone(int i)
+    {
+        if(ref_ == i)
+        {
+            const int o = i ^ 1;
+            if(HasPlayhead(core_[o]))
             {
-                const int32_t p = a.GetPosition();
-                b.Start(p < 0 ? p : 0);
+                song_ -= Offset(o);
+                offset_[o] = 0;
+                ref_       = o;
+                ref_len_   = core_[o].GetLength();
+            }
+            else
+            {
+                ref_     = -1;
+                ref_len_ = 0;
             }
         }
-        RememberRunning();
+        offset_[i] = 0;
     }
+
+    /** Play tap: start both engines (the reference from its top, the other at its
+     *  offset), or stop everything. */
+    void TogglePlay()
+    {
+        const bool start = !song_running_;
+        if(start)
+        {
+            song_         = 0;
+            song_running_ = true;
+            StartAtSong(0);
+            StartAtSong(1);
+        }
+        else
+        {
+            core_[0].Stop();
+            core_[1].Stop();
+            song_running_ = false;
+        }
+        TransportChanged(start);
+    }
+
+    /** Play held for a second: start or stop just this engine. Stopping the last
+     *  running engine stops the transport; starting one from silence starts song
+     *  time where this engine's beat 1 sits, so the other comes in aligned later. */
+    void ToggleEngine(int e)
+    {
+        looper::LoopCore &c = core_[e];
+        if(c.IsRunning())
+        {
+            c.Stop();
+            if(!core_[e ^ 1].IsRunning())
+            {
+                song_running_ = false;
+                TransportChanged(false);
+            }
+        }
+        else if(song_running_)
+        {
+            StartAtSong(e);
+        }
+        else
+        {
+            song_         = HasPlayhead(c) ? Offset(e) : 0;
+            song_running_ = true;
+            StartAtSong(e);
+            TransportChanged(true);
+        }
+    }
+
+    /** The transport started or stopped: realign the internal clock's beat and send
+     *  MIDI Start / Stop (internal-clock mode). */
+    void TransportChanged(bool start)
+    {
+        if(cm_->getClockMode() == FREE)
+        {
+            if(start)
+            {
+                // restart the clock's beat so the delay and MIDI clock line up
+                cm_->setNow(0);
+                cm_->setNow(1);
+                cm_->setNow(2);
+                clock_origin_units_ = cm_->getTimelineUnits();
+            }
+            if(transport_out_)
+                hw_->queueMidiTransport(midi_ch_[0], start);
+        }
+    }
+
+    // ------------- notes to voices -------------
 
     /** Transpose in semitones for a knob step: fifths and fourths, two steps an octave. */
     static int SemisForStep(int step)
@@ -878,37 +1081,6 @@ class NoteLooper : public looper::Output
         grid_shown_      = true;
     }
 
-    /** Play: start or stop both loops together. */
-    void TogglePlay()
-    {
-        const bool start = !IsRunning();
-        if(start)
-        {
-            core_[0].Start();
-            core_[1].Start();
-        }
-        else
-        {
-            core_[0].Stop();
-            core_[1].Stop();
-        }
-        RememberRunning();
-
-        if(cm_->getClockMode() == FREE)
-        {
-            if(start)
-            {
-                // restart the clock's beat so the delay and MIDI clock line up
-                cm_->setNow(0);
-                cm_->setNow(1);
-                cm_->setNow(2);
-                clock_origin_units_ = cm_->getTimelineUnits();
-            }
-            if(transport_out_)
-                hw_->queueMidiTransport(midi_ch_[0], start);
-        }
-    }
-
     // ------------- step view -------------
 
     /** Play and Loop are both down: start the one-second count. */
@@ -980,6 +1152,14 @@ class NoteLooper : public looper::Output
         const looper::LoopCore &c = Core();
         int32_t pos = HasPlayhead(c) ? c.GetPosition() : (IsRunning() ? bar_phase_ : 0);
         return pos < 0 ? 0 : pos;
+    }
+
+    /** Is the playhead the view shows moving? (The current engine's loop playing, or
+     *  the transport when it has no loop yet.) */
+    bool ViewRunning() const
+    {
+        const looper::LoopCore &c = Core();
+        return HasPlayhead(c) ? c.IsRunning() && c.GetPosition() >= 0 : IsRunning();
     }
 
     /** Window start that shows `pos`: its bar's start, or, when the bar is wider
@@ -1128,22 +1308,23 @@ class NoteLooper : public looper::Output
 
         const looper::LoopCore &c    = Core();
         const uint8_t           code = ViewCode(view_engine_);
-        const int32_t g   = ViewGridUnits();
-        const int32_t w   = kViewSteps * g;
-        const bool    has = HasPlayhead(c);
-        const int32_t pos = PlayheadUnits();
+        const int32_t g       = ViewGridUnits();
+        const int32_t w       = kViewSteps * g;
+        const bool    has     = HasPlayhead(c);
+        const int32_t pos     = PlayheadUnits();
+        const bool    running = ViewRunning();
 
         view_start_ = ClampStart(view_start_);
 
         // follow the playhead when it runs off the window, unless you've just navigated
-        const bool in_view = IsRunning() && pos >= view_start_ && pos < view_start_ + w;
-        if(IsRunning() && !in_view && play_in_view_ && now_ms - nav_ms_ >= kNavHoldMs)
+        const bool in_view = running && pos >= view_start_ && pos < view_start_ + w;
+        if(running && !in_view && play_in_view_ && now_ms - nav_ms_ >= kNavHoldMs)
         {
             view_start_ = FollowStart(pos);
             TrimDormantToView();
             view_start_ = ClampStart(view_start_);
         }
-        play_in_view_ = IsRunning() && pos >= view_start_ && pos < view_start_ + w;
+        play_in_view_ = running && pos >= view_start_ && pos < view_start_ + w;
 
         const int32_t limit = EditLimit();
         int n               = static_cast<int>((limit - view_start_) / g);
@@ -1197,9 +1378,18 @@ class NoteLooper : public looper::Output
     }
 
     looper::LoopCore core_[2]; // one loop per engine: [0] Chroma, [1] Slice
-    bool             was_running_[2];
     LayerSwitcher   *switcher_ = nullptr;
     volatile uint8_t view_layer_[2]; // layer in view, per engine
+
+    // song time: set and read in the audio callback
+    int32_t  song_;          // units since the reference loop's beat 1 (Play)
+    bool     song_running_;  // the transport
+    bool     song_have_tl_;
+    uint32_t song_last_tl_;
+    int8_t   ref_;           // the reference engine (its beat 1 is song time 0), -1 none
+    int32_t  ref_len_;       // its length, once known
+    int32_t  offset_[2];     // where each engine's beat 1 falls in song time (raw)
+    bool     had_loop_[2];   // had a loop last block
 
     BaseEngine       **engines_ = nullptr;
     chompi::Hardware  *hw_      = nullptr;
@@ -1246,11 +1436,12 @@ class NoteLooper : public looper::Output
     bool     loop_clear_fired_;
     uint32_t loop_press_ms_;
 
-    // Play key, and the Play + Loop view gesture
+    // Play key: tap = both engines, hold = this engine, + Loop = step view
     bool     play_down_;
-    bool     play_tap_ok_;  // release toggles the transport
-    bool     view_armed_;   // Play and Loop both down
-    bool     view_fired_;   // this hold already switched views
+    bool     play_tap_ok_;   // release toggles the transport; also gates the hold
+    uint32_t play_press_ms_;
+    bool     view_armed_;    // Play and Loop both down
+    bool     view_fired_;    // this hold already switched views
     uint32_t view_press_ms_;
 
     // step view: written in the audio callback, read by the UI
