@@ -356,7 +356,7 @@ namespace chompi
         void SetLooper(NoteLooper *looper) { looper_ = looper; }
 
         /** LOOPER: build signature. For 3 s after the boot rainbow, white keys 1-4 light
-         *  green (update-5), so you can tell at a glance which build is on the card. */
+         *  orange (update-6), so you can tell at a glance which build is on the card. */
         void ShowBuildSignature() { signature_until_ = System::GetNow() + 3000; }
 
         void ResetSmtLeds()
@@ -659,18 +659,21 @@ namespace chompi
 
             r = g = b = 0.f;
 
-            // LOOPER: teal while the loop / clock is running; white in the step view
-            // (dim white when stopped in the step view)
-            if (looper_ && looper_->InStepView()) {
-                r = g = b = looper_->IsRunning() ? 1.f : .25f;
-            }
-            else if (looper_ && looper_->IsRunning()) {
-                r = teal[0];
-                g = teal[1];
-                b = teal[2];
-            }
-            else {
-                r = g = b = 0.f;
+            // LOOPER: Play LED. Teal: the engine you're on is playing. Dim teal: only
+            // the other engine is playing. Off: stopped. In the step view, the same
+            // in white.
+            if (looper_) {
+                const bool mine = looper_->EngineRunning(fx_->getEngine());
+                const bool any = looper_->IsRunning();
+                const float lv = mine ? 1.f : (any ? .2f : 0.f);
+                if (looper_->InStepView()) {
+                    r = g = b = mine ? 1.f : .25f;
+                }
+                else {
+                    r = teal[0] * lv;
+                    g = teal[1] * lv;
+                    b = teal[2] * lv;
+                }
             }
 
             SetPthLedFloat(led_map[33], r, g, b);
@@ -693,7 +696,7 @@ namespace chompi
                     case looper::State::OVERDUB: c = pink; break;
                     case looper::State::PLAYING:
                         c = green;
-                        level = looper_->IsRunning() ? 1.f : .25f;
+                        level = looper_->EngineRunning(fx_->getEngine()) ? 1.f : .25f;
                         break;
                     default: break;
                 }
@@ -744,12 +747,12 @@ namespace chompi
             // LOOPER: quantize grid display (overrides the keys for a moment)
             DrawLooperGrid(looper_);
 
-            // LOOPER: build signature (see ShowBuildSignature): white keys 1-4 green
+            // LOOPER: build signature (see ShowBuildSignature): white keys 1-4 orange
             if (signature_until_ != 0 && now < signature_until_) {
                 static const Hardware::SwId sig_keys[4] = {
                     Hardware::SwId::KEY_1, Hardware::SwId::KEY_2, Hardware::SwId::KEY_3, Hardware::SwId::KEY_4};
                 for (int k = 0; k < 4; k++) {
-                    SetSmtLedFloat(led_map[static_cast<int>(sig_keys[k])], green[0], green[1], green[2]);
+                    SetSmtLedFloat(led_map[static_cast<int>(sig_keys[k])], orange[0], orange[1], orange[2]);
                 }
             }
 

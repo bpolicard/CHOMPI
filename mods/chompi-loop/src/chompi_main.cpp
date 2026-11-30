@@ -7,8 +7,8 @@
 // LOOPER: code space. The audio path is included first and compiled at the build's
 // -O3: the engines, the sample player, the effects, the clock and the looper core.
 // Everything after the push (pages, menus, MIDI, options, presets, the looper's
-// glue) is compiled for size: it runs a few times a second, not per sample.
-// (#pragma once in each header means the later includes don't recompile them.)
+// glue, the loop files) is compiled for size: it runs a few times a second, not per
+// sample. (#pragma once in each header means the later includes don't recompile them.)
 #include "EngineBase.h"
 #include "SampleManager.h"
 #include "SampleEngine.h"
@@ -25,6 +25,7 @@
 #include "ArpeggiatorSequencer.h"
 #include "StateSaver.h"
 #include "NoteLooper.h"
+#include "LoopFiles.h"
 #include "MidiManager.h"
 #include "ui.h"
 #pragma GCC pop_options
@@ -55,6 +56,7 @@ ArpeggiatorSequencer arpSeq;
 clockManager cManager;
 MidiManager midi;
 NoteLooper noteLooper; // (not "looper": that name is the looper code's namespace)
+loop_files::Service loopFiles; // LOOPER: loop slots on the SD card
 granularDelay delay;
 StateSaver stateSaver;
 BaseEngine* engines[2] = { &sEngine, &slice };
@@ -268,6 +270,9 @@ void SDCallback(void* data)
 
     file_manager.ProcessRequests();
 
+    // LOOPER: loop slot files (read at boot, then saved / copied / erased slots)
+    loopFiles.Process();
+
     if(now - pret > 50)
     {
         pret = now;
@@ -367,6 +372,7 @@ void MainLoop(void* data)
                 engines[i]->setSample(14);
             }
             loading_screen_time = System::GetNow();
+            loopFiles.Begin(); // LOOPER: samples are in; read the loop slots back
         }
     }
     if (loading_screen_time) {
