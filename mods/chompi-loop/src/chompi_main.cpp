@@ -1,22 +1,33 @@
 #include "hardware.h"
 #include "temp_led_stuff.h"
-#include "ui.h"
 #include "daisysp.h"
 #include "fatfs.h"
 #include "diskio.h"
-#include "OptionsManager.h"
+
+// LOOPER: code space. The audio path is included first and compiled at the build's
+// -O3: the engines, the sample player, the effects, the clock and the looper core.
+// Everything after the push (pages, menus, MIDI, options, presets, the looper's
+// glue) is compiled for size: it runs a few times a second, not per sample.
+// (#pragma once in each header means the later includes don't recompile them.)
 #include "EngineBase.h"
+#include "SampleManager.h"
 #include "SampleEngine.h"
 #include "SliceEngine.h"
-#include "SampleManager.h"
-#include "ArpeggiatorSequencer.h"
 #include "clockManager.h"
-#include "MidiManager.h"
-#include "FxEngine.h"
 #include "granularDelay.h"
-#include "StateSaver.h"
 #include "reverb.h"
+#include "FxEngine.h"
+#include "LoopCore.h"
+
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+#include "OptionsManager.h"
+#include "ArpeggiatorSequencer.h"
+#include "StateSaver.h"
 #include "NoteLooper.h"
+#include "MidiManager.h"
+#include "ui.h"
+#pragma GCC pop_options
 
 #define MAX_CYCLES 256
 #define MAX_SAMPLES_PER_CYCLE 2048
