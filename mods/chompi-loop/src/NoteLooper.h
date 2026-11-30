@@ -14,6 +14,11 @@
  *  nearest beat of song time. Play tap: both engines. Play held for a second: only
  *  the engine you're on.
  *
+ *  Loop slots: every sample bank of each engine has two loop slots, A and B, kept in
+ *  SDRAM (loop_store). A slot holds one engine's loop (both layers), its offset, and
+ *  the settings it was saved with (filled in by the shift menu). Saving and loading
+ *  go through the input FIFO, so they happen between audio blocks.
+ *
  *  Layers: each engine plays up to two sample banks at once. A note's layer travels
  *  in its engine code (engine | layer << 1), so the loops keep each layer's notes
  *  apart, and in its key id to the engine (+ kLayerKeyOffset for layer 2). Notes you
@@ -33,7 +38,7 @@
  *
  *  Threading: two contexts talk to the looper.
  *   - Main loop (UI pages): Queue...() calls and the Set...() / ...Grid() setters.
- *     Notes, edits and navigation go through a FIFO.
+ *     Notes, edits, navigation and slot loads / saves go through a FIFO.
  *   - Audio callback (ui.GenerateEvents, MidiManager, AudioCallback): everything else,
  *     called directly. Process() runs once per audio block in the same context.
  */
@@ -83,6 +88,60 @@ static inline int WhiteIndex(int id)
 }
 } // namespace looper_ui
 
+// ------------- loop slots -------------
+
+/** Values kept per layer in a slot: pitch, start, end, volume, attack, release,
+ *  filter, pan, reducer, loop, sustain (knob positions, 0-1). */
+constexpr int kSlotLayerValues = 11;
+/** Effect values kept in a slot: magic knob, magic mix, randomness, feedback,
+ *  compressor. */
+constexpr int kSlotFxValues = 5;
+constexpr int kNumBanks     = 15; // sample banks per engine (1-15)
+
+/** A saved loop: one engine's notes (both layers) and the sound it was saved with. */
+struct LoopSlot
+{
+    uint8_t  valid;       // holds a loop
+    uint8_t  was_ref;     // was the reference loop when saved (offset 0)
+    uint8_t  view_layer;  // layer in view when saved; it played the slot's bank
+    uint8_t  other_bank;  // bank (1-15) the other layer played, 0 = none
+    int8_t   transpose;   // Chroma key transpose
+    uint8_t  layer_ok[2]; // layer values below are set
+    uint8_t  reserved;
+    int32_t  len;         // loop length in units
+    int32_t  offset;      // where its beat 1 fell in the reference loop
+    uint32_t n;           // notes
+    float    layer[2][kSlotLayerValues];
+    float    fx[kSlotFxValues];
+    looper::Event ev[looper::kMaxEvents]; // positions already quantized
+};
+
+/** Every bank's A / B slots, for both engines, plus which ones need writing to /
+ *  erasing from the SD card (one bit per bank and slot: (bank - 1) * 2 + slot). */
+struct LoopSlotStore
+{
+    LoopSlot          slots[2][kNumBanks][2];
+    volatile uint32_t write_req[2];
+    volatile uint32_t erase_req[2];
+
+    static bool InRange(int bank) { return bank >= 1 && bank <= kNumBanks; }
+    LoopSlot   &At(int engine, int bank, int slot) { return slots[engine & 1][bank - 1][slot & 1]; }
+    static uint32_t Bit(int bank, int slot) { return 1u << ((bank - 1) * 2 + (slot & 1)); }
+    void RequestWrite(int engine, int bank, int slot)
+    {
+        erase_req[engine & 1] &= ~Bit(bank, slot);
+        write_req[engine & 1] |= Bit(bank, slot);
+    }
+    void RequestErase(int engine, int bank, int slot)
+    {
+        write_req[engine & 1] &= ~Bit(bank, slot);
+        erase_req[engine & 1] |= Bit(bank, slot);
+    }
+};
+
+/** In SDRAM (zeroed at boot): about 1.2 MB. */
+static LoopSlotStore loop_store __attribute__((section(".sdram_bss")));
+
 /** The shift menu, which keeps each layer's knob values and the pending bank. The
  *  normal page reaches it through the looper. */
 class LayerSwitcher
@@ -103,15 +162,18 @@ struct LooperInput
         NOTE_OFF,
         STEP_EDIT,
         STEP_NAV,
+        SLOT_SAVE,
+        SLOT_LOAD,
     };
     Type    type;
-    uint8_t engine; // NOTE_ON / STEP_EDIT: engine code (engine | layer << 1)
-    int8_t  key;
+    uint8_t engine; // NOTE_ON / STEP_EDIT: engine code (engine | layer << 1). SLOT_*: engine
+    int8_t  key;    // SLOT_*: bank (1-15)
     int8_t  nn;
     uint8_t note;
-    int8_t  step;  // STEP_EDIT: step on the page. STEP_NAV: +1 forward, -1 back
+    int8_t  step;  // STEP_EDIT: step on the page. STEP_NAV: +1 forward, -1 back. SLOT_*: slot
     bool    sound; // NOTE_ON: the looper sounds the note (and stops it on NOTE_OFF)
                    // STEP_EDIT: first note of this press (decides erase vs. add)
+                   // SLOT_SAVE: write it to the card too
 };
 
 class NoteLooper : public looper::Output
@@ -244,6 +306,37 @@ class NoteLooper : public looper::Output
         return core_[engine & 1].HasNotesIn(Code(engine, layer), -looper::kMaxLength, 2 * looper::kMaxLength);
     }
 
+    // ------------- loop slots (main loop) -------------
+
+    /** Copy an engine's loop into a bank's slot (the caller fills in the settings).
+     *  write: flag it for writing to the SD card. An engine without a closed loop
+     *  leaves the slot as it was. */
+    void QueueSlotSave(uint8_t engine, int bank, int slot, bool write)
+    {
+        LooperInput in{LooperInput::Type::SLOT_SAVE,
+                       static_cast<uint8_t>(engine & 1),
+                       static_cast<int8_t>(bank),
+                       0,
+                       0,
+                       static_cast<int8_t>(slot & 1),
+                       write};
+        input_fifo_.PushBack(in);
+    }
+
+    /** Replace an engine's loop with a bank's slot, placed where song time puts it.
+     *  (The caller applies the slot's settings.) */
+    void QueueSlotLoad(uint8_t engine, int bank, int slot)
+    {
+        LooperInput in{LooperInput::Type::SLOT_LOAD,
+                       static_cast<uint8_t>(engine & 1),
+                       static_cast<int8_t>(bank),
+                       0,
+                       0,
+                       static_cast<int8_t>(slot & 1),
+                       false};
+        input_fifo_.PushBack(in);
+    }
+
     // ------------- main loop side (UI pages) -------------
 
     /** A key press, on the layer in view of its engine. nn / note: the pitch to
@@ -356,7 +449,7 @@ class NoteLooper : public looper::Output
 
     int Transpose() const { return transpose_; }
 
-    /** Set the transpose outright (from a preset or an A / B state). */
+    /** Set the transpose outright (from a preset, an A / B state or a loop slot). */
     void SetTranspose(int semis)
     {
         semis = semis < -kMaxTranspose ? -kMaxTranspose : (semis > kMaxTranspose ? kMaxTranspose : semis);
@@ -651,6 +744,8 @@ class NoteLooper : public looper::Output
                     break;
                 case LooperInput::Type::STEP_EDIT: StepEdit(in); break;
                 case LooperInput::Type::STEP_NAV: StepNav(in.step, now_ms); break;
+                case LooperInput::Type::SLOT_SAVE: SaveSlot(in.engine & 1, in.key, in.step, in.sound); break;
+                case LooperInput::Type::SLOT_LOAD: LoadSlot(in.engine & 1, in.key, in.step); break;
             }
         }
 
@@ -996,6 +1091,86 @@ class NoteLooper : public looper::Output
             if(transport_out_)
                 hw_->queueMidiTransport(midi_ch_[0], start);
         }
+    }
+
+    // ------------- loop slots (audio callback) -------------
+
+    /** Copy engine e's loop into a slot: its notes (positions quantized, erased and
+     *  still-held notes left out), length, and offset. */
+    void SaveSlot(int e, int bank, int slot, bool write)
+    {
+        if(!LoopSlotStore::InRange(bank))
+            return;
+        const looper::LoopCore &c = core_[e];
+        if(c.GetLength() <= 0 || !HasPlayhead(c))
+            return; // no closed loop: the slot stays as it was
+        LoopSlot &d = loop_store.At(e, bank, slot);
+        uint32_t  n = 0;
+        for(size_t i = 0; i < c.GetNumEvents() && n < looper::kMaxEvents; i++)
+        {
+            const looper::Event &ev = c.GetEvent(i);
+            if(ev.flags & (looper::kFlagHeld | looper::kFlagErased))
+                continue;
+            looper::Event x = ev;
+            x.pos           = c.Quantized(ev);
+            x.flags         = looper::kFlagSnapped;
+            d.ev[n++]       = x;
+        }
+        d.n       = n;
+        d.len     = c.GetLength();
+        d.offset  = Offset(e);
+        d.was_ref = ref_ == e ? 1 : 0;
+        d.valid   = 1;
+        if(write)
+            loop_store.RequestWrite(e, bank, slot);
+    }
+
+    /** Replace engine e's loop with a slot's, placed where song time puts it: as the
+     *  reference if the other engine has no loop, otherwise at the slot's offset
+     *  (counting down if its entry hasn't come yet in this reference pass). */
+    void LoadSlot(int e, int bank, int slot)
+    {
+        if(!LoopSlotStore::InRange(bank))
+            return;
+        const LoopSlot &s = loop_store.At(e, bank, slot);
+        if(!s.valid || s.len <= 0)
+            return;
+        looper::LoopCore &c = core_[e];
+        const int         o = e ^ 1;
+
+        c.Clear();
+        c.EnsureLoop(0, s.len / looper::kUnitsPerBar);
+        c.ConsumeClockResetRequest(); // a recalled loop doesn't move the clock
+        c.BeginEditPass();
+        for(uint32_t i = 0; i < s.n && i < looper::kMaxEvents; i++)
+        {
+            const looper::Event &ev = s.ev[i];
+            c.InsertNote(ev.engine, ev.key, ev.nn, ev.note, ev.pos, ev.dur_us, ev.grid);
+        }
+
+        if(!HasPlayhead(core_[o]))
+        {
+            ref_        = e;
+            offset_[e]  = 0;
+            ref_len_    = c.GetLength();
+        }
+        else if(ref_ == e)
+        {
+            offset_[e] = 0;
+            ref_len_   = c.GetLength();
+        }
+        else
+        {
+            ref_       = o;
+            offset_[e] = s.was_ref ? 0 : s.offset;
+        }
+        had_loop_[e] = true;
+
+        if(song_running_)
+            c.StartAt(song_ - Offset(e));
+        else
+            c.Stop();
+        view_tick_ = 0;
     }
 
     // ------------- notes to voices -------------

@@ -76,6 +76,15 @@ namespace chompi
                 }
             }
 
+            // LOOP SLOTS
+            ab_down_ = -1;
+            ab_saved_ = false;
+            ab_time_ = 0;
+            loaded_bank_[0] = loaded_bank_[1] = 0;
+            loaded_slot_[0] = loaded_slot_[1] = 0;
+            flash_slot_ = -1;
+            flash_time_ = 0;
+
             fx_->setGranularFeedback(feedback);
 
             InitStatesFromDefault();
@@ -110,29 +119,10 @@ namespace chompi
                 transport_blinking = true;
             }
 
-            if (now - copy_time > 1000 && copy_pressed) {
-                StateSaver::State src = state_->getState();
-                saveState(fx_->getEngine(), state_->getState());
-                size_t dst = ((fx_->getEngine() << 1) | state_->getState()) ^ 2;
-                state_->setPlay(dst, arpSeq_->getPlay(fx_->getEngine() ^ 1));
-                state_->Copy(src);
-                copy_pressed = false;
-                copy_blinking = true;
-                copy_blink_state = true;
-                copy_blink_time = last_copy_blink = now;
-            }
-
-            if (copy_blinking) {
-                if (now - copy_blink_time < 1000) {
-                    if (now - last_copy_blink > 125) {
-                        copy_blink_state = !copy_blink_state;
-                        last_copy_blink = now;
-                    }
-                }
-                else {
-                    copy_blinking = false;
-                    copy_blink_state = false;
-                }
+            // LOOP SLOTS: A / B held for a second saves the loop into that slot
+            if (ab_down_ >= 0 && !ab_saved_ && now - ab_time_ > 1000) {
+                SaveLoopSlot(ab_down_);
+                ab_saved_ = true;
             }
 
             // chompi key
@@ -431,25 +421,27 @@ namespace chompi
                 SetSmtLedFloat(7, 0.f, 0.f, 0.f);
             }
 
-            StateSaver::State st = state_->getState();
-            // FX pre / post looper
-            if (st == StateSaver::State::A) {
-                SetSmtLedFloat(5, yellow[0], yellow[1], yellow[2]);
-                if (copy_blink_state) {
-                    SetSmtLedFloat(6, green[0], green[1], green[2]);
+            // LOOP SLOTS: the A / B keys. Bright yellow: the slot you're in on this
+            // bank. Dim yellow: a slot that holds a loop. Off: empty. Green flash: saved.
+            {
+                const size_t eng = fx_->getEngine();
+                const uint8_t bank = engines_[eng]->getVoiceSlot();
+                for (int s = 0; s < 2; s++) {
+                    const int led = 5 + s;
+                    if (flash_slot_ == s && now - flash_time_ < 1000) {
+                        const float on = ((now - flash_time_) / 125) % 2 == 0 ? 1.f : 0.f;
+                        SetSmtLedFloat(led, 0.f, on, 0.f);
+                    }
+                    else if (loaded_bank_[eng] == bank && loaded_slot_[eng] == s) {
+                        SetSmtLedFloat(led, yellow[0], yellow[1], yellow[2]);
+                    }
+                    else if (LoopSlotStore::InRange(bank) && loop_store.At(eng, bank, s).valid) {
+                        SetSmtLedFloat(led, .2f * yellow[0], .2f * yellow[1], .2f * yellow[2]);
+                    }
+                    else {
+                        SetSmtLedFloat(led, 0.f, 0.f, 0.f);
+                    }
                 }
-                else {
-                    SetSmtLedFloat(6, 0.f, 0.f, 0.f);
-                }
-            }
-            else {
-                if (copy_blink_state) {
-                    SetSmtLedFloat(5, green[0], green[1], green[2]);
-                }
-                else {
-                    SetSmtLedFloat(5, 0.f, 0.f, 0.f);
-                }
-                SetSmtLedFloat(6, yellow[0], yellow[1], yellow[2]);
             }
         
             // Input select
@@ -929,16 +921,23 @@ namespace chompi
 
                 if(rising && selected_slot != kSlotNone)
                 {
+                    const size_t eng = fx_->getEngine();
                     if(preset_mode == PresetMode::SAVE_SEL)
                     {
 
                         blink_startt = System::GetNow();
 
                         preset_mode = PresetMode::SAVING;
+                        const uint8_t src_bank = engines_[eng]->getVoiceSlot(); // LOOP SLOTS
                         DumpValuePresets(selected_slot);
                         presets_->Save(fx_->getEngine(), selected_slot);
                         engines_[fx_->getEngine()]->saveFileToSlot(static_cast<size_t>(selected_slot));
                         engines_[fx_->getEngine()]->setSample(static_cast<size_t>(selected_slot - 1));
+                        // LOOP SLOTS: the bank's A / B loops go with it
+                        CopyLoopSlots(eng, src_bank, selected_slot);
+                        if (loaded_bank_[eng] == src_bank) {
+                            loaded_bank_[eng] = selected_slot;
+                        }
                     }
                     else if(preset_mode == PresetMode::COPY_DEST)
                     {
@@ -951,6 +950,10 @@ namespace chompi
                         if (copy_src != selected_slot) {
                             engines_[fx_->getEngine()]->copySlot(copy_src, selected_slot, cs_engine, 0);
                         }
+                        // LOOP SLOTS: the source bank's A / B loops go with it (same engine only)
+                        if (cs_engine == eng) {
+                            CopyLoopSlots(eng, copy_src, selected_slot);
+                        }
                     }
                     else if(preset_mode == PresetMode::ERASE_SEL)
                     {
@@ -962,6 +965,7 @@ namespace chompi
 
                         engines_[fx_->getEngine()]->deleteSlot(static_cast<size_t>(selected_slot));
                         engines_[fx_->getEngine()]->setSample(14);
+                        EraseLoopSlots(eng, selected_slot); // LOOP SLOTS
                     }
                 }
                 return false;
@@ -1032,49 +1036,23 @@ namespace chompi
                 break;
             }
 
-
-            case static_cast<uint16_t>(Hardware::SwId::KEY_21): // A State
+            // LOOP SLOTS: A / B. Tap switches to that slot of the bank in view (an
+            // empty one starts as a copy of what's playing); hold for a second saves
+            // the loop into it (see Draw).
+            case static_cast<uint16_t>(Hardware::SwId::KEY_21): // A, fall through
+            case static_cast<uint16_t>(Hardware::SwId::KEY_22): // B
             {
+                const int s = buttonID == static_cast<uint16_t>(Hardware::SwId::KEY_21) ? 0 : 1;
                 if (rising) {
-                    if (state_->getState()!= StateSaver::State::A) {
-                        arpSeq_->setTempNote();
-                        saveState(fx_->getEngine(), StateSaver::State::B);
-                        size_t dst = ((fx_->getEngine() << 1) | state_->getState()) ^ 0b10;
-                        state_->setPlay(dst, arpSeq_->getPlay(fx_->getEngine() ^ 1));
-                        recallState(fx_->getEngine(), StateSaver::State::A, true);
-                        state_->setState(true);
-                        arpSeq_->checkTempNote();
-                    }
-                    else {
-                        copy_time = System::GetNow();
-                        copy_pressed = true;
-                    }
+                    ab_down_ = s;
+                    ab_time_ = System::GetNow();
+                    ab_saved_ = false;
                 }
-                else {
-                    copy_pressed = false;
-                }
-                break;
-            }
-            case static_cast<uint16_t>(Hardware::SwId::KEY_22): // B State
-            {
-                if(rising)
-                {
-                    if (state_->getState() != StateSaver::State::B) {
-                        arpSeq_->setTempNote();
-                        saveState(fx_->getEngine(), StateSaver::State::A);
-                        size_t dst = ((fx_->getEngine() << 1) | state_->getState()) ^ 0b10;
-                        state_->setPlay(dst, arpSeq_->getPlay(fx_->getEngine() ^ 1));
-                        recallState(fx_->getEngine(), StateSaver::State::B, true);
-                        state_->setState(false);
-                        arpSeq_->checkTempNote();
+                else if (ab_down_ == s) {
+                    if (!ab_saved_) {
+                        SwitchLoopSlot(s);
                     }
-                    else {
-                        copy_time = System::GetNow();
-                        copy_pressed = true;
-                    }
-                }
-                else {
-                    copy_pressed = false;
+                    ab_down_ = -1;
                 }
                 break;
             }
@@ -1206,6 +1184,8 @@ namespace chompi
 
             copy_src = kSlotNone;
             preset_mode = PresetMode::NONE;
+
+            ab_down_ = -1; // LOOP SLOTS
         }
 
         inline void SetSwitchState(bool state) { switch_state = state; }
@@ -1460,8 +1440,222 @@ namespace chompi
             pending_bank_[eng & 1] = slot;
         }
 
+        /** The bank (1-15) one of an engine's layers plays. */
+        uint8_t EngineLayerSlot(size_t eng, int layer)
+        {
+            if (eng == CHROMATIC) {
+                return static_cast<sampleEngine *>(engines_[CHROMATIC])->getLayerSlot(layer);
+            }
+            return static_cast<sliceEngine *>(engines_[SLICE])->getLayerSlot(layer);
+        }
+
+        // ---------------- LOOP SLOTS ----------------
+
+        static void LayerUiToArray(const LayerUi &u, float *v)
+        {
+            v[0] = u.pitch;
+            v[1] = u.start;
+            v[2] = u.end;
+            v[3] = u.volume;
+            v[4] = u.attack;
+            v[5] = u.release;
+            v[6] = u.filter;
+            v[7] = u.pan;
+            v[8] = u.reduce;
+            v[9] = u.loop;
+            v[10] = u.sustain;
+        }
+
+        static void ArrayToLayerUi(const float *v, LayerUi &u)
+        {
+            u.pitch = v[0];
+            u.start = v[1];
+            u.end = v[2];
+            u.volume = v[3];
+            u.attack = v[4];
+            u.release = v[5];
+            u.filter = v[6];
+            u.pan = v[7];
+            u.reduce = v[8];
+            u.loop = v[9];
+            u.sustain = v[10];
+            u.valid = true;
+        }
+
+        /** Put a slot's values for one layer on the engine's edit layer, playing bank. */
+        void ApplyLayerValues(size_t eng, uint8_t bank, const float *v)
+        {
+            if (engines_[eng]->isValidSample(bank)) {
+                engines_[eng]->setSample(bank - 1);
+            }
+            engines_[eng]->setGlobalPitchFree(v[0]);
+            engines_[eng]->resetGlobalPitchQuant();
+            engines_[eng]->setStartPoint(v[1]);
+            engines_[eng]->setEndPoint(v[2]);
+            engines_[eng]->setSampleVolume(v[3]);
+            engines_[eng]->setAttack(v[4]);
+            engines_[eng]->setRelease(v[5]);
+            engines_[eng]->setMasterCutoff(v[6]);
+            engines_[eng]->setPan(v[7]);
+            engines_[eng]->setSampleReducer(v[8]);
+            engines_[eng]->setLoop(v[9]);
+            engines_[eng]->setSustain(v[10]);
+        }
+
+        /** The settings a slot keeps: each layer's values, the layer in view, the other
+         *  layer's bank, the transpose and the effects. (The notes come from the looper.) */
+        void FillSlotSettings(LoopSlot &d)
+        {
+            const size_t eng = fx_->getEngine();
+            const int view = looper_ ? looper_->ViewLayer(eng) : 0;
+            StoreLayerUi(eng, view);
+            for (int l = 0; l < kNumLayers; l++) {
+                const bool ok = layer_ui_[eng & 1][l].valid && EngineLayerAssigned(engines_, eng, l);
+                d.layer_ok[l] = ok ? 1 : 0;
+                if (ok) {
+                    LayerUiToArray(layer_ui_[eng & 1][l], d.layer[l]);
+                }
+            }
+            d.view_layer = static_cast<uint8_t>(view);
+            d.other_bank = EngineLayerAssigned(engines_, eng, view ^ 1) ? EngineLayerSlot(eng, view ^ 1) : 0;
+            d.transpose = (eng == CHROMATIC && looper_) ? static_cast<int8_t>(looper_->Transpose()) : 0;
+            d.fx[0] = enc_values[0][3];
+            d.fx[1] = enc_values[1][3];
+            d.fx[2] = randomness;
+            d.fx[3] = feedback;
+            d.fx[4] = final_comp;
+        }
+
+        /** Bring back a slot's settings: each layer's bank and values, the layer in
+         *  view, the transpose and the effects. `bank` is the bank the slot belongs to
+         *  (the layer in view plays it). */
+        void ApplySlotSettings(const LoopSlot &t, uint8_t bank)
+        {
+            const size_t eng = fx_->getEngine();
+            const int view = t.view_layer & 1;
+            for (int l = 0; l < kNumLayers; l++) {
+                const uint8_t b = l == view ? bank : t.other_bank;
+                if (b == 0 || !t.layer_ok[l]) {
+                    continue;
+                }
+                EngineSetEditLayer(engines_, eng, l);
+                ApplyLayerValues(eng, b, t.layer[l]);
+                ArrayToLayerUi(t.layer[l], layer_ui_[eng & 1][l]);
+            }
+            EngineSetEditLayer(engines_, eng, view);
+            if (looper_) {
+                looper_->SetViewLayer(eng, view);
+            }
+            if (layer_ui_[eng & 1][view].valid) {
+                LoadLayerUi(eng, view);
+            }
+            if (eng == CHROMATIC && looper_) {
+                looper_->SetTranspose(t.transpose);
+            }
+            enc_values[0][3] = t.fx[0];
+            enc_values[1][3] = t.fx[1];
+            randomness = t.fx[2];
+            feedback = t.fx[3];
+            final_comp = t.fx[4];
+            fx_->setGranularMain(enc_values[0][3]);
+            fx_->setGranularMix(enc_values[1][3], eng);
+            fx_->setGranularAlt(randomness);
+            fx_->setGranularFeedback(feedback);
+            fx_->setFinalComp(final_comp);
+            pending_bank_[eng & 1] = 0;
+        }
+
+        /** Hold A / B: save the current loop and settings into that slot of the bank in
+         *  view, and flag it for the card. */
+        void SaveLoopSlot(int s)
+        {
+            const size_t eng = fx_->getEngine();
+            const uint8_t bank = engines_[eng]->getVoiceSlot();
+            if (!looper_ || !LoopSlotStore::InRange(bank)) {
+                return;
+            }
+            FillSlotSettings(loop_store.At(eng, bank, s));
+            looper_->QueueSlotSave(eng, bank, s, true);
+            loaded_bank_[eng] = bank;
+            loaded_slot_[eng] = s;
+            flash_slot_ = static_cast<int8_t>(s);
+            flash_time_ = System::GetNow();
+        }
+
+        /** Tap A / B: keep the loop you're leaving in its slot (for the session), then
+         *  recall this slot of the bank in view, or, if it's empty, start it as a copy
+         *  of what's playing. */
+        void SwitchLoopSlot(int s)
+        {
+            const size_t eng = fx_->getEngine();
+            const uint8_t bank = engines_[eng]->getVoiceSlot();
+            if (!looper_ || !LoopSlotStore::InRange(bank)) {
+                return;
+            }
+            if (loaded_bank_[eng] == bank && loaded_slot_[eng] == s) {
+                return; // already there
+            }
+            if (LoopSlotStore::InRange(loaded_bank_[eng])) {
+                FillSlotSettings(loop_store.At(eng, loaded_bank_[eng], loaded_slot_[eng]));
+                looper_->QueueSlotSave(eng, loaded_bank_[eng], loaded_slot_[eng], false);
+            }
+            LoopSlot &t = loop_store.At(eng, bank, s);
+            if (t.valid) {
+                ApplySlotSettings(t, bank);
+                looper_->QueueSlotLoad(eng, bank, s);
+            }
+            else {
+                FillSlotSettings(t);
+                looper_->QueueSlotSave(eng, bank, s, false);
+            }
+            loaded_bank_[eng] = bank;
+            loaded_slot_[eng] = s;
+        }
+
+        /** Bank save / copy: a bank's two slots go to another bank (and to the card). */
+        void CopyLoopSlots(size_t eng, int from, int to)
+        {
+            if (from == to || !LoopSlotStore::InRange(from) || !LoopSlotStore::InRange(to)) {
+                return;
+            }
+            for (int s = 0; s < 2; s++) {
+                LoopSlot &dst = loop_store.At(eng, to, s);
+                dst = loop_store.At(eng, from, s);
+                if (dst.valid) {
+                    loop_store.RequestWrite(eng, to, s);
+                }
+                else {
+                    loop_store.RequestErase(eng, to, s);
+                }
+            }
+        }
+
+        /** Bank erase: its two slots are emptied (and deleted from the card). */
+        void EraseLoopSlots(size_t eng, int bank)
+        {
+            if (!LoopSlotStore::InRange(bank)) {
+                return;
+            }
+            for (int s = 0; s < 2; s++) {
+                loop_store.At(eng, bank, s).valid = 0;
+                loop_store.RequestErase(eng, bank, s);
+            }
+            if (loaded_bank_[eng] == bank) {
+                loaded_bank_[eng] = 0;
+            }
+        }
+
         LayerUi layer_ui_[2][kNumLayers]; // per engine, per layer
         uint8_t pending_bank_[2];         // per engine: bank (1-15) waiting, 0 = none
+
+        // LOOP SLOTS
+        int8_t   ab_down_;        // A (0) / B (1) held, -1 = neither
+        bool     ab_saved_;       // this hold already saved
+        uint32_t ab_time_;        // when it went down
+        uint8_t  loaded_bank_[2]; // per engine: bank of the slot the loop came from, 0 = none
+        uint8_t  loaded_slot_[2]; // per engine: that slot (A / B)
+        int8_t   flash_slot_;     // slot whose key flashes green after a save, -1 = none
+        uint32_t flash_time_;
 
         NoteLooper *looper_ = nullptr; // LOOPER
         clockManager *clock_manager_;
@@ -1489,9 +1683,6 @@ namespace chompi
         bool blink_state = true;
         uint32_t blink_startt;
         uint32_t last_blink;
-
-        bool copy_pressed, copy_blinking, copy_blink_state;
-        uint32_t copy_time, copy_blink_time, last_copy_blink;
 
         int32_t window_encoder_counter;
 
