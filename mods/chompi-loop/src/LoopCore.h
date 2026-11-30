@@ -1,1070 +1,1064 @@
-// Host tests for LoopCore. From this folder:
-//   g++ -std=c++17 -Wall -Wextra -O1 -o test_loopcore test_loopcore.cpp && ./test_loopcore
-#include "../LoopCore.h"
-#include <cstdio>
-#include <cstdlib>
-#include <vector>
+/** LoopCore
+ *  Hardware-independent logic for the polyphonic note-event looper.
+ *
+ *  Everything here is plain C++ with no libDaisy dependencies, so it can be
+ *  compiled and tested on a computer. NoteLooper.h connects it to CHOMPI.
+ *
+ *  Positions are measured in "units": the 24 PPQN clock subdivided by 32,
+ *  so one beat = 768 units. 768 divides evenly by every quantize grid we use
+ *  (including triplets), which keeps all the timing math in integers.
+ *
+ *  LoopCore also sounds the notes you play by hand ("live notes"). That's what lets
+ *  live quantize hold a note back until the next grid line, so what you hear while
+ *  playing is what gets recorded.
+ *
+ *  The step view edits the loop directly: InsertNote / EraseRange / HasNotesIn /
+ *  StepMask, each edit as its own undo layer (BeginEditPass). It can also append
+ *  "dormant" bars past the loop's end: they are shown and editable but not part of
+ *  the loop until the first note is placed in one (AppendDormantBar).
+ */
+#pragma once
+#include <cstddef>
+#include <cstdint>
 
-using namespace looper;
-
-struct Hit
+namespace looper
 {
-    double  t_ms;
-    int32_t pos;
-    int8_t  key;
-    bool    on;
-    bool    live; // a note played by hand (LiveNoteOn / LiveNoteOff), not a looped one
-    uint8_t note;
+
+constexpr int32_t  kUnitsPerTick   = 32;
+constexpr int32_t  kUnitsPerBeat   = 24 * kUnitsPerTick; // 768
+constexpr int32_t  kBeatsPerBar    = 4;                  // 4/4, always
+constexpr int32_t  kUnitsPerBar    = kUnitsPerBeat * kBeatsPerBar;
+constexpr int32_t  kMaxBars        = 60;
+constexpr int32_t  kMaxLength      = kMaxBars * kUnitsPerBar;
+constexpr size_t   kMaxEvents      = 1024;
+constexpr size_t   kMaxPendingOffs = 32;
+constexpr size_t   kMaxLiveNotes   = 24;   // notes played by hand, sounding or about to
+constexpr uint32_t kMinNoteUs      = 1000; // shortest note we'll schedule (1 ms)
+
+/** Quantize grids, coarse to fine, alternating straight and triplet, then off.
+ *  Index:  0    1     2    3     4     5      6     7      8
+ *  Grid:   1/4  1/4T  1/8  1/8T  1/16  1/16T  1/32  1/32T  off  */
+constexpr int     kNumGrids              = 9;
+constexpr int     kGridOff               = 8;
+constexpr int     kGridSixteenth         = 4;
+constexpr int32_t kGridUnits[kNumGrids]  = {768, 512, 384, 256, 192, 128, 96, 64, 0};
+constexpr uint8_t kGridNotes[kNumGrids]  = {4, 6, 8, 12, 16, 24, 32, 48, 0}; // notes per whole note
+
+enum class State : uint8_t
+{
+    EMPTY,     // no loop
+    ARMED,     // waiting for the first note
+    RECORDING, // first pass: length not set yet (or set, waiting for the bar line)
+    PLAYING,   // loop closed and playing (or paused, see IsRunning)
+    OVERDUB,   // loop playing and recording new notes on top
 };
 
-struct Rec : Output
+constexpr uint8_t kFlagHeld     = 1 << 0; // key still held: length unknown, don't play yet
+constexpr uint8_t kFlagFromMidi = 1 << 1; // arrived over MIDI: don't echo to MIDI out
+constexpr uint8_t kFlagSnapped  = 1 << 2; // quantized when recorded (live): play pos as-is
+constexpr uint8_t kFlagErased   = 1 << 3; // erased from the step view: silent until undone
+
+struct Event
 {
-    std::vector<Hit> hits;
-    double           t_ms = 0;
-    LoopCore        *core = nullptr;
-    void LoopNoteOn(const Event &e) override
-    {
-        hits.push_back({t_ms, core->GetPosition(), e.key, true, false, e.note});
-    }
-    void LoopNoteOff(uint8_t, int8_t key, uint8_t note, bool) override
-    {
-        hits.push_back({t_ms, core->GetPosition(), key, false, false, note});
-    }
-    void LiveNoteOn(const Event &e) override
-    {
-        hits.push_back({t_ms, core->GetPosition(), e.key, true, true, e.note});
-    }
-    void LiveNoteOff(const Event &e) override
-    {
-        hits.push_back({t_ms, core->GetPosition(), e.key, false, true, e.note});
-    }
+    int32_t  pos;     // raw (unquantized) position from loop start, in units
+    uint32_t rec_odo; // playhead odometer when recorded (prevents instant double hits).
+                      // While kFlagErased is set: the pass the note belonged to.
+    uint32_t dur_us;  // note length in µs. While kFlagHeld is set: the note-on time.
+    int8_t   key;     // engine voice id (Hardware::SwId value)
+    int8_t   nn;      // transpose in semitones (Slice: slice + 1, 0 = by key)
+    uint8_t  engine;  // engine code: 0 = chroma, 1 = slice, + 2 for layer 2
+    uint8_t  note;    // MIDI note number, for MIDI out
+    uint16_t pass;    // recording pass number, for undo (an erased note: the erasing pass)
+    uint8_t  flags;
+    uint8_t  grid;    // quantize grid (index into kGridUnits) when this note was played
 };
 
-static int failures = 0;
-#define CHECK(cond, ...)                         \
-    do                                           \
-    {                                            \
-        if(!(cond))                              \
-        {                                        \
-            printf("FAIL %s:%d: ", __FILE__, __LINE__); \
-            printf(__VA_ARGS__);                 \
-            printf("\n");                        \
-            failures++;                          \
-        }                                        \
-    } while(0)
-
-// 120 BPM: one beat = 500 ms = 768 units
-struct Sim
+/** Where the looper sends its notes. NoteLooper implements this. */
+class Output
 {
-    LoopCore core;
-    Rec      rec;
-    double   t_ms     = 0;
-    double   units    = 0;
-    double   bpm      = 120;
-    Sim()
+  public:
+    virtual ~Output() {}
+
+    /** A looped note starts / stops. */
+    virtual void LoopNoteOn(const Event &ev) = 0;
+    virtual void
+    LoopNoteOff(uint8_t engine, int8_t key, uint8_t note, bool from_midi)
+        = 0;
+
+    /** A note played by hand starts / stops. Kept apart from looped notes: the
+     *  engines keep a voice going while either the hand or the loop wants it, so a
+     *  looped note ending never cuts off a key you're still holding. */
+    virtual void LiveNoteOn(const Event &ev)  = 0;
+    virtual void LiveNoteOff(const Event &ev) = 0;
+};
+
+class LoopCore
+{
+  public:
+    void Init(Output *out)
     {
-        rec.core = &core;
-        core.Init(&rec);
+        out_         = out;
+        record_grid_ = kGridSixteenth;
+        strength_    = 100;
+        live_        = true;
+        running_  = false;
+        have_time_ = false;
+        sync_      = false;
+        beat_phase_ = 0;
+        odo_        = 0;
+        now_us_     = 0;
+        request_clock_reset_ = false;
+        for(auto &p : pending_)
+            p.active = false;
+        for(auto &n : live_notes_)
+            n.active = false;
+        live_seq_ = 0;
+        ClearAll();
     }
-    uint32_t timeline() const { return static_cast<uint32_t>(units); }
-    void     step(double ms = 1.0)
+
+    /** Grid for notes played from now on (index into kGridUnits).
+     *  Notes already in the loop keep the grid they were played with. */
+    void SetRecordGrid(int grid_index)
     {
-        t_ms += ms;
-        units += ms * (bpm / 60.0) * kUnitsPerBeat / 1000.0;
-        rec.t_ms = t_ms;
-        core.Process(timeline(), static_cast<uint32_t>(t_ms * 1000.0));
+        record_grid_ = grid_index < 0 ? 0 : (grid_index >= kNumGrids ? kGridOff : grid_index);
     }
-    void run_to(double ms)
+    int GetRecordGrid() const { return record_grid_; }
+
+    /** 0-100 (%): how far a note is pulled toward its grid line */
+    void SetStrength(int32_t strength_pct)
     {
-        while(t_ms + 1e-9 < ms)
-            step();
+        strength_ = strength_pct < 0 ? 0 : (strength_pct > 100 ? 100 : strength_pct);
     }
-    std::vector<Hit> ons_between(double a, double b, int8_t key = -1) const
+
+    /** true (default): while the loop runs, a note you play waits for the next
+     *  grid line before it sounds, and is recorded on that line.
+     *  false: notes sound the moment you play them; your timing is recorded as
+     *  played and pulled to the grid on playback. */
+    void SetLiveQuantize(bool live) { live_ = live; }
+
+    /** sync: snap a new loop's start to the nearest beat line (following an external
+     *  clock, or joining another loop). beat_phase: units since the last beat line. */
+    void SetSyncInfo(bool sync, int32_t beat_phase)
     {
-        std::vector<Hit> v;
-        for(auto &h : rec.hits)
-            if(h.on && h.t_ms >= a && h.t_ms < b && (key < 0 || h.key == key))
-                v.push_back(h);
-        return v;
+        sync_       = sync;
+        beat_phase_ = beat_phase;
     }
-    // first note-on / note-off of a key at or after a time (-1 if none)
-    double first_on(int8_t key, double after = 0, int live = -1) const
+
+    /** Call once per audio block with the shared timeline position and the time in µs. */
+    void Process(uint32_t timeline, uint32_t now_us)
     {
-        for(auto &h : rec.hits)
-            if(h.on && h.key == key && h.t_ms >= after && (live < 0 || h.live == (live == 1)))
-                return h.t_ms;
-        return -1;
+        now_us_       = now_us;
+        int32_t delta = 0;
+        if(have_time_)
+        {
+            const int32_t d = static_cast<int32_t>(timeline - last_timeline_);
+            if(d > 0)
+            {
+                delta          = d > kUnitsPerBar ? kUnitsPerBar : d; // ignore glitches
+                last_timeline_ = timeline;
+            }
+        }
+        else
+        {
+            last_timeline_ = timeline;
+            have_time_     = true;
+        }
+
+        if(running_ && delta > 0)
+            Advance(delta);
+
+        ReleaseDueLiveNotes();
+        ServiceNoteOffs();
     }
-    double first_off(int8_t key, double after = 0, int live = -1) const
+
+    // ---------------- performance input ----------------
+
+    /** A note played by hand (keyboard or MIDI in). It's recorded while recording
+     *  or overdubbing.
+     *  sound = true: LoopCore also sounds it, and stops it after NoteOff. With live
+     *  quantize on and the loop running, it waits for the next grid line (a note
+     *  even slightly after a line waits for the following one) and is recorded
+     *  there; otherwise it sounds right away.
+     *  sound = false: something else is already sounding it (e.g. the arpeggiator). */
+    void NoteOn(uint8_t engine,
+                int8_t  key,
+                int8_t  nn,
+                uint8_t note,
+                bool    from_midi,
+                bool    sound = false)
     {
-        for(auto &h : rec.hits)
-            if(!h.on && h.key == key && h.t_ms >= after && (live < 0 || h.live == (live == 1)))
-                return h.t_ms;
-        return -1;
+        const bool first = state_ == State::ARMED;
+        if(first)
+            BeginFirstPass();
+
+        // Where the note belongs. With live quantize: the next grid line. The first
+        // note of a loop is beat 1, so it belongs at the loop start instead (when
+        // snapping to a beat that's the nearest beat, which may be just behind it).
+        const int32_t g      = kGridUnits[record_grid_];
+        int32_t       target = pos_;
+        if(live_)
+            target = first ? PullTo(pos_, 0, g) : PullForward(pos_, g);
+
+        // While the loop runs, the note waits for the playhead to get there.
+        const bool grid_running
+            = running_
+              && (state_ == State::RECORDING || state_ == State::PLAYING
+                  || state_ == State::OVERDUB);
+        const int32_t wait = grid_running && target > pos_ ? target - pos_ : 0;
+
+        if(sound)
+            AddLiveNote(engine, key, nn, note, from_midi, wait);
+
+        const bool recording
+            = state_ == State::RECORDING || (state_ == State::OVERDUB && running_);
+        if(!recording)
+            return;
+
+        if(num_events_ >= kMaxEvents)
+        {
+            full_ = true;
+            return;
+        }
+
+        int32_t p     = target;
+        uint8_t flags = kFlagHeld | (from_midi ? kFlagFromMidi : 0);
+        if(live_)
+        {
+            // Stored where it sounds. (Its length stays exactly as played.)
+            if(state_ == State::OVERDUB)
+                p = Mod(p, len_); // a grid line at the loop end is the downbeat
+            flags |= kFlagSnapped;
+        }
+
+        Event &e  = events_[num_events_++];
+        e.pos     = p;
+        e.rec_odo = odo_;
+        e.dur_us  = now_us_; // note-on time until the key is released
+        e.key     = key;
+        e.nn      = nn;
+        e.engine  = engine;
+        e.note    = note;
+        e.pass    = pass_;
+        e.flags   = flags;
+        e.grid    = static_cast<uint8_t>(record_grid_);
     }
-    size_t count(int8_t key, bool on, bool live) const
+
+    /** Key released. Returns true if LoopCore is sounding this note (it stops it
+     *  itself, as long after it started as the key was held); false if the
+     *  caller should stop it. */
+    bool NoteOff(int8_t key)
+    {
+        // match the most recent held event for this key
+        for(size_t i = num_events_; i-- > 0;)
+        {
+            Event &e = events_[i];
+            if((e.flags & kFlagHeld) && e.key == key)
+            {
+                uint32_t dur = now_us_ - e.dur_us;
+                e.dur_us     = dur < kMinNoteUs ? kMinNoteUs : dur;
+                e.flags &= static_cast<uint8_t>(~kFlagHeld);
+                break;
+            }
+        }
+
+        // the live note on this key (there's at most one still held)
+        for(auto &n : live_notes_)
+        {
+            if(!n.active || n.released || n.ev.key != key)
+                continue;
+            const uint32_t held = now_us_ - n.press_us;
+            n.held_us           = held < kMinNoteUs ? kMinNoteUs : held;
+            n.released          = true;
+            if(n.sounding)
+            {
+                n.off_us = n.start_us + n.held_us;
+                ReleaseDueLiveNotes(); // (right now, if it sounded from the press)
+            }
+            // Still waiting for its grid line: it plays when it gets there.
+            return true;
+        }
+        return false;
+    }
+
+    // ---------------- controls ----------------
+
+    /** CHOMPI tap. press_timeline: the shared timeline position when the key went down. */
+    void ChompiTap(uint32_t press_timeline)
+    {
+        switch(state_)
+        {
+            case State::EMPTY: state_ = State::ARMED; break;
+            case State::ARMED: state_ = State::EMPTY; break;
+            case State::RECORDING:
+                if(len_ == 0)
+                    CloseFirstPass(press_timeline);
+                else
+                    overdub_after_close_ = !overdub_after_close_; // tapped again before the bar line
+                break;
+            case State::PLAYING:
+                state_ = State::OVERDUB;
+                pass_++;
+                break;
+            case State::OVERDUB: state_ = State::PLAYING; break;
+        }
+    }
+
+    /** Transport start. Restarts a closed loop from the top.
+     *  start_pos <= 0: a negative value delays the downbeat by that many units
+     *  (used to land it on the next MIDI clock tick after a MIDI Start). */
+    void Start(int32_t start_pos = 0)
+    {
+        StartAt(start_pos > 0 ? 0 : start_pos);
+    }
+
+    /** Start a closed loop at a position in it. pos >= 0: that far into the loop
+     *  (wrapped to its length), as if it had been playing all along. pos < 0: the
+     *  downbeat comes that many units from now. */
+    void StartAt(int32_t pos)
+    {
+        running_ = true;
+        ResolveWaitingLiveNotes(); // the grid starts over
+        if(state_ == State::PLAYING || state_ == State::OVERDUB)
+        {
+            pos_       = pos < 0 ? pos : Mod(pos, len_);
+            scan_from_ = pos_ - 1; // include a note sitting exactly on the start point
+        }
+    }
+
+    /** Transport stop. Pauses everything and releases looper notes. Live notes
+     *  you're holding keep sounding until you let go. */
+    void Stop()
+    {
+        running_ = false;
+        AllNotesOff();
+        ResolveWaitingLiveNotes();
+    }
+
+    /** Remove the most recent recording pass (or step edit). Notes that pass erased
+     *  come back; bars that pass opened close again. Undoing the first take clears
+     *  the loop. */
+    void Undo()
+    {
+        if(state_ == State::ARMED || state_ == State::RECORDING)
+        {
+            Clear();
+            return;
+        }
+
+        const uint16_t last = MaxPass();
+        if(last <= 1)
+        {
+            Clear();
+            return;
+        }
+
+        size_t w = 0;
+        for(size_t r = 0; r < num_events_; r++)
+        {
+            Event e = events_[r];
+            if(e.pass == last)
+            {
+                if(!(e.flags & kFlagErased))
+                    continue; // a note of the undone pass: gone
+                // a note the undone pass erased: back, in its own layer
+                e.flags &= static_cast<uint8_t>(~kFlagErased);
+                e.pass    = static_cast<uint16_t>(e.rec_odo);
+                e.rec_odo = odo_ - static_cast<uint32_t>(len_);
+            }
+            events_[w++] = e;
+        }
+        num_events_ = w;
+        full_       = false;
+        pass_       = last - 1;
+        if(state_ == State::OVERDUB)
+            state_ = State::PLAYING;
+
+        // the bars this pass opened (by placing the first note in them) close
+        // again, and become dormant so the view they were in still exists.
+        while(len_ > kUnitsPerBar && bar_pass_[len_ / kUnitsPerBar - 1] == last)
+        {
+            bar_pass_[len_ / kUnitsPerBar - 1] = 0;
+            len_ -= kUnitsPerBar;
+            dormant_bars_++;
+        }
+        if(pos_ >= len_)
+        {
+            pos_       = Mod(pos_, len_);
+            scan_from_ = pos_ - 1;
+        }
+    }
+
+    /** Clear the loop. (Notes you're playing by hand carry on.) */
+    void Clear()
+    {
+        AllNotesOff();
+        ClearAll();
+    }
+
+    // ---------------- step view edits ----------------
+
+    /** Make sure there's a loop to edit. With none, create an empty loop of `bars`
+     *  bars and play it. If the transport is already running, the loop started at
+     *  the last bar line (phase = units since it); otherwise it starts now, as a
+     *  first note would (realigning the internal clock). */
+    void EnsureLoop(int32_t phase, int32_t bars = 1)
+    {
+        if(state_ != State::EMPTY && state_ != State::ARMED)
+            return;
+        if(bars < 1)
+            bars = 1;
+        if(bars > kMaxBars)
+            bars = kMaxBars;
+        if(running_)
+        {
+            pass_ = 1;
+            pos_  = phase < 0 ? 0 : Mod(phase, kUnitsPerBar);
+        }
+        else
+            BeginFirstPass();
+        num_events_          = 0;
+        full_                = false;
+        len_                 = bars * kUnitsPerBar;
+        state_               = State::PLAYING;
+        scan_from_           = pos_ - 1;
+        overdub_after_close_ = false;
+    }
+
+    /** Start a new undo layer for the edit(s) that follow. */
+    void BeginEditPass() { pass_ = MaxPass() + 1; }
+
+    // Dormant bars: shown and editable past the loop's end, but the loop keeps
+    // wrapping at its old length until a note is placed in one. Then every bar up
+    // to that one joins the loop (as part of the current edit pass, so Undo takes
+    // them out again).
+
+    /** Append one dormant bar. Returns false if there's no loop or no room. */
+    bool AppendDormantBar()
+    {
+        if(len_ <= 0 || state_ == State::RECORDING)
+            return false;
+        if(len_ / kUnitsPerBar + dormant_bars_ >= kMaxBars)
+            return false;
+        dormant_bars_++;
+        return true;
+    }
+
+    /** Keep at most `keep` dormant bars (0 drops them all). */
+    void TrimDormantBars(int32_t keep)
+    {
+        if(keep < 0)
+            keep = 0;
+        if(dormant_bars_ > keep)
+            dormant_bars_ = keep;
+    }
+
+    int32_t GetDormantBars() const { return dormant_bars_; }
+
+    /** Loop length plus the dormant bars: how far the step view may reach. */
+    int32_t EditLength() const { return len_ + dormant_bars_ * kUnitsPerBar; }
+
+    /** Any note of this engine starting in [from, to)? */
+    bool HasNotesIn(uint8_t engine, int32_t from, int32_t to) const
+    {
+        for(size_t i = 0; i < num_events_; i++)
+        {
+            const Event &e = events_[i];
+            if(e.engine != engine || (e.flags & kFlagErased))
+                continue;
+            const int32_t q = Quantized(e);
+            if(q >= from && q < to)
+                return true;
+        }
+        return false;
+    }
+
+    /** Erase this engine's notes starting in [from, to). They're kept, silent, so
+     *  Undo can bring them back. Returns how many. */
+    size_t EraseRange(uint8_t engine, int32_t from, int32_t to)
     {
         size_t n = 0;
-        for(auto &h : rec.hits)
-            if(h.key == key && h.on == on && h.live == live)
+        for(size_t i = 0; i < num_events_; i++)
+        {
+            Event &e = events_[i];
+            if(e.engine != engine || (e.flags & kFlagErased))
+                continue;
+            const int32_t q = Quantized(e);
+            if(q < from || q >= to)
+                continue;
+            e.rec_odo = e.pass; // remembered for Undo
+            e.pass    = pass_;
+            e.flags |= kFlagErased;
+            n++;
+        }
+        return n;
+    }
+
+    /** Add a note at a position in the loop (a step start), dur_us long. It plays
+     *  when the playhead gets there. Needs a loop (see EnsureLoop). A position in
+     *  a dormant bar wakes that bar (and any before it) into the loop. */
+    bool InsertNote(uint8_t  engine,
+                    int8_t   key,
+                    int8_t   nn,
+                    uint8_t  note,
+                    int32_t  pos,
+                    uint32_t dur_us,
+                    uint8_t  grid)
+    {
+        if(state_ == State::EMPTY || state_ == State::ARMED)
+            return false;
+        if(num_events_ >= kMaxEvents)
+        {
+            full_ = true;
+            return false;
+        }
+        if(len_ > 0)
+        {
+            if(pos >= len_ && pos < EditLength())
+                WakeBarsThrough(pos);
+            pos = Mod(pos, len_);
+        }
+        Event &e  = events_[num_events_++];
+        e.pos     = pos;
+        e.rec_odo = odo_ - static_cast<uint32_t>(len_); // never "just played live"
+        e.dur_us  = dur_us < kMinNoteUs ? kMinNoteUs : dur_us;
+        e.key     = key;
+        e.nn      = nn;
+        e.engine  = engine;
+        e.note    = note;
+        e.pass    = pass_;
+        e.flags   = kFlagSnapped;
+        e.grid    = grid;
+        return true;
+    }
+
+    /** One bit per step: bit i set if a note of this engine starts in
+     *  [from + i * step_units, from + (i + 1) * step_units). steps <= 32. */
+    uint32_t StepMask(uint8_t engine, int32_t from, int32_t step_units, int steps) const
+    {
+        if(step_units <= 0 || steps <= 0)
+            return 0;
+        if(steps > 32)
+            steps = 32;
+        const int32_t to = from + step_units * steps;
+        uint32_t      m  = 0;
+        for(size_t i = 0; i < num_events_; i++)
+        {
+            const Event &e = events_[i];
+            if(e.engine != engine || (e.flags & kFlagErased))
+                continue;
+            const int32_t q = Quantized(e);
+            if(q < from || q >= to)
+                continue;
+            m |= 1u << ((q - from) / step_units);
+        }
+        return m;
+    }
+
+    /** The grid of the first note of this engine starting in [from, to), or -1 if
+     *  none. (For the step view's note colours.) */
+    int StepGrid(uint8_t engine, int32_t from, int32_t to) const
+    {
+        for(size_t i = 0; i < num_events_; i++)
+        {
+            const Event &e = events_[i];
+            if(e.engine != engine || (e.flags & kFlagErased))
+                continue;
+            const int32_t q = Quantized(e);
+            if(q >= from && q < to)
+                return e.grid;
+        }
+        return -1;
+    }
+
+    // ---------------- queries ----------------
+
+    State    GetState() const { return state_; }
+    bool     IsRunning() const { return running_; }
+    bool     HasLoop() const { return len_ > 0 && state_ != State::RECORDING; }
+    bool     IsFull() const { return full_; }
+    int32_t  GetLength() const { return len_; }
+    int32_t  GetPosition() const { return pos_; }
+    size_t   GetNumEvents() const { return num_events_; }
+    const Event &GetEvent(size_t i) const { return events_[i]; }
+
+    /** Notes played by hand that LoopCore is sounding or about to sound. */
+    size_t GetNumLiveNotes() const
+    {
+        size_t n = 0;
+        for(const auto &ln : live_notes_)
+            if(ln.active)
                 n++;
         return n;
     }
+
+    /** True once after the first note in free-clock mode, so the clock can realign. */
+    bool ConsumeClockResetRequest()
+    {
+        const bool r         = request_clock_reset_;
+        request_clock_reset_ = false;
+        return r;
+    }
+
+    /** Where an event plays within the loop. */
+    int32_t Quantized(const Event &e) const
+    {
+        int32_t p = e.pos;
+        if(!(e.flags & kFlagSnapped))
+            p = Pull(p, kGridUnits[e.grid < kNumGrids ? e.grid : kGridOff]);
+        if(len_ > 0 && p >= len_)
+            p -= len_; // a grid line at the loop end belongs to the downbeat
+        return p;
+    }
+
+  private:
+    struct PendingOff
+    {
+        uint32_t off_us;
+        int8_t   key;
+        uint8_t  engine;
+        uint8_t  note;
+        bool     from_midi;
+        bool     active;
+    };
+
+    /** A note played by hand that LoopCore is sounding, or will sound on a grid line. */
+    struct LiveNote
+    {
+        Event    ev;        // key, nn, engine, note, flags (the rest is unused)
+        uint32_t press_us;  // when the key went down
+        uint32_t start_odo; // odometer value at which it sounds (while waiting)
+        uint32_t start_us;  // when it started sounding
+        uint32_t held_us;   // how long the key was held (once released)
+        uint32_t off_us;    // when it stops (once released and sounding)
+        uint32_t seq;       // press order
+        bool     sounding;
+        bool     released;
+        bool     active;
+    };
+
+    static int32_t Mod(int32_t a, int32_t m)
+    {
+        int32_t r = a % m;
+        return r < 0 ? r + m : r;
+    }
+
+    /** Nearest multiple of g (works for negative positions too). */
+    static int32_t RoundToGrid(int32_t p, int32_t g)
+    {
+        const int32_t f = p + g / 2;
+        const int32_t d = f >= 0 ? f / g : -((-f + g - 1) / g); // floor(f / g)
+        return d * g;
+    }
+
+    /** Next multiple of g at or after p (works for negative positions too). */
+    static int32_t CeilToGrid(int32_t p, int32_t g)
+    {
+        const int32_t d = p >= 0 ? (p + g - 1) / g : -((-p) / g); // ceil(p / g)
+        return d * g;
+    }
+
+    /** Pull a position toward grid line `line` by the quantize strength.
+     *  g = 0 (grid off): unchanged. */
+    int32_t PullTo(int32_t p, int32_t line, int32_t g) const
+    {
+        if(g <= 0 || strength_ <= 0)
+            return p;
+        return p + ((line - p) * strength_) / 100;
+    }
+
+    /** Pull a position toward the nearest line of grid g (playback quantize). */
+    int32_t Pull(int32_t p, int32_t g) const
+    {
+        return g > 0 ? PullTo(p, RoundToGrid(p, g), g) : p;
+    }
+
+    /** Pull a position toward the next line of grid g, never earlier (live quantize). */
+    int32_t PullForward(int32_t p, int32_t g) const
+    {
+        return g > 0 ? PullTo(p, CeilToGrid(p, g), g) : p;
+    }
+
+    uint16_t MaxPass() const
+    {
+        uint16_t m = 0;
+        for(size_t i = 0; i < num_events_; i++)
+            if(events_[i].pass > m)
+                m = events_[i].pass;
+        return m;
+    }
+
+    /** The bars from the loop's end up to the one holding `pos` join the loop,
+     *  credited to the current edit pass. */
+    void WakeBarsThrough(int32_t pos)
+    {
+        const int32_t new_len = (pos / kUnitsPerBar + 1) * kUnitsPerBar;
+        for(int32_t b = len_ / kUnitsPerBar; b < new_len / kUnitsPerBar; b++)
+            bar_pass_[b] = pass_;
+        dormant_bars_ -= (new_len - len_) / kUnitsPerBar;
+        len_ = new_len;
+    }
+
+    void ClearAll()
+    {
+        state_       = State::EMPTY;
+        num_events_  = 0;
+        len_         = 0;
+        pos_         = 0;
+        scan_from_   = -1;
+        pass_        = 0;
+        full_        = false;
+        overdub_after_close_ = false;
+        dormant_bars_ = 0;
+        for(auto &b : bar_pass_)
+            b = 0;
+    }
+
+    void BeginFirstPass()
+    {
+        state_   = State::RECORDING;
+        pass_    = 1;
+        len_     = 0;
+        running_ = true;
+
+        if(sync_)
+        {
+            // Snapping to a beat (external clock, or joining another loop): the
+            // loop starts on the nearest beat. Played late -> the loop started a
+            // moment ago (positive position). Played early -> the loop starts on the
+            // coming beat (negative position).
+            const int32_t ph = beat_phase_;
+            pos_ = ph < kUnitsPerBeat / 2 ? ph : ph - kUnitsPerBeat;
+        }
+        else
+        {
+            // Internal clock, nothing else playing: this note is beat 1, exactly.
+            pos_                 = 0;
+            request_clock_reset_ = true;
+        }
+        scan_from_ = -1;
+    }
+
+    void CloseFirstPass(uint32_t press_timeline)
+    {
+        // Position at the moment the key went down, not when it was released
+        int32_t back = static_cast<int32_t>(last_timeline_ - press_timeline);
+        if(back < 0)
+            back = 0;
+        if(back > kUnitsPerBar)
+            back = kUnitsPerBar;
+        const int32_t close_pos = pos_ - back;
+
+        int32_t bars = close_pos <= 0 ? 0 : (close_pos + kUnitsPerBar / 2) / kUnitsPerBar;
+        if(bars < 1)
+            bars = 1;
+        if(bars > kMaxBars)
+            bars = kMaxBars;
+        len_ = bars * kUnitsPerBar;
+
+        if(pos_ >= len_)
+        {
+            // Closed after the bar line: the loop already wrapped a moment ago.
+            // Carry on from the matching position; anything played in the overshoot
+            // was heard live and wraps around to the start for the next pass.
+            FinalizeFirstPass();
+            pos_       = Mod(pos_, len_);
+            scan_from_ = pos_;
+        }
+        // Otherwise keep recording until the playhead reaches the bar line
+        // (handled in Advance), so notes played in the remaining time are kept.
+    }
+
+    void FinalizeFirstPass()
+    {
+        for(size_t i = 0; i < num_events_; i++)
+            events_[i].pos = Mod(events_[i].pos, len_);
+        state_ = State::PLAYING;
+        if(overdub_after_close_)
+        {
+            overdub_after_close_ = false;
+            state_               = State::OVERDUB;
+            pass_++;
+        }
+    }
+
+    void Advance(int32_t delta)
+    {
+        odo_ += static_cast<uint32_t>(delta);
+        StartDueLiveNotes();
+
+        if(state_ == State::RECORDING)
+        {
+            pos_ += delta;
+            if(len_ == 0 && pos_ >= kMaxLength)
+                len_ = kMaxLength; // hit the length cap: close at the cap
+            if(len_ > 0 && pos_ >= len_)
+            {
+                const int32_t over = Mod(pos_ - len_, len_);
+                FinalizeFirstPass();
+                Fire(-1, over); // the downbeat lands right on time
+                pos_       = over;
+                scan_from_ = over;
+            }
+            return;
+        }
+
+        if(state_ != State::PLAYING && state_ != State::OVERDUB)
+            return; // EMPTY / ARMED: nothing to play
+
+        int32_t to = pos_ + delta;
+        if(to >= len_)
+        {
+            Fire(scan_from_, len_ - 1);
+            to = Mod(to - len_, len_);
+            Fire(-1, to);
+        }
+        else
+        {
+            Fire(scan_from_, to);
+        }
+        pos_       = to;
+        scan_from_ = to;
+    }
+
+    /** Play every event whose quantized position is in (from, to]. */
+    void Fire(int32_t from, int32_t to)
+    {
+        if(to <= from)
+            return;
+        const uint32_t fresh_window = static_cast<uint32_t>(len_ / 2);
+        for(size_t i = 0; i < num_events_; i++)
+        {
+            const Event &e = events_[i];
+            if(e.flags & (kFlagHeld | kFlagErased))
+                continue; // still being held (length unknown), or erased
+            const int32_t q = Quantized(e);
+            if(q <= from || q > to)
+                continue;
+            // Don't replay a note right after it was played live
+            // (e.g. it was played a moment before the position it was recorded at).
+            if(odo_ - e.rec_odo < fresh_window)
+                continue;
+            PlayEvent(e);
+        }
+    }
+
+    void PlayEvent(const Event &e)
+    {
+        if(out_)
+            out_->LoopNoteOn(e);
+        ScheduleOff(e);
+    }
+
+    void ScheduleOff(const Event &e)
+    {
+        const uint32_t off = now_us_ + e.dur_us;
+        const bool     midi = e.flags & kFlagFromMidi;
+
+        // Same pitch already scheduled: the voice was just retriggered, so it now
+        // follows the new note's length. (A voice is a pitch on an engine.)
+        for(auto &p : pending_)
+        {
+            if(p.active && p.engine == e.engine && p.note == e.note)
+            {
+                p.off_us = off;
+                p.key    = e.key;
+                return;
+            }
+        }
+        for(auto &p : pending_)
+        {
+            if(!p.active)
+            {
+                p = {off, e.key, e.engine, e.note, midi, true};
+                return;
+            }
+        }
+        // No free slot: release the note due soonest and reuse its slot
+        PendingOff *soonest = &pending_[0];
+        for(auto &p : pending_)
+            if(static_cast<int32_t>(p.off_us - soonest->off_us) < 0)
+                soonest = &p;
+        if(out_)
+            out_->LoopNoteOff(soonest->engine, soonest->key, soonest->note, soonest->from_midi);
+        *soonest = {off, e.key, e.engine, e.note, midi, true};
+    }
+
+    void ServiceNoteOffs()
+    {
+        for(auto &p : pending_)
+        {
+            if(p.active && static_cast<int32_t>(now_us_ - p.off_us) >= 0)
+            {
+                p.active = false;
+                if(out_)
+                    out_->LoopNoteOff(p.engine, p.key, p.note, p.from_midi);
+            }
+        }
+    }
+
+    void AllNotesOff()
+    {
+        for(auto &p : pending_)
+        {
+            if(p.active)
+            {
+                p.active = false;
+                if(out_)
+                    out_->LoopNoteOff(p.engine, p.key, p.note, p.from_midi);
+            }
+        }
+    }
+
+    // ---------------- live notes ----------------
+
+    void AddLiveNote(uint8_t engine, int8_t key, int8_t nn, uint8_t note, bool from_midi, int32_t wait)
+    {
+        // A key can only be down once. A note on it that's still held lost its
+        // release somewhere (or a MIDI note-on was repeated): let it go first.
+        for(auto &n : live_notes_)
+            if(n.active && !n.released && n.ev.key == key)
+                EndLiveNote(n);
+
+        LiveNote *slot = nullptr;
+        for(auto &n : live_notes_)
+        {
+            if(!n.active)
+            {
+                slot = &n;
+                break;
+            }
+        }
+        if(!slot)
+        {
+            // All in use (very unlikely): let go of the oldest
+            slot = &live_notes_[0];
+            for(auto &n : live_notes_)
+                if(static_cast<int32_t>(n.seq - slot->seq) < 0)
+                    slot = &n;
+            EndLiveNote(*slot);
+        }
+
+        LiveNote &n = *slot;
+        n.ev        = Event{};
+        n.ev.key    = key;
+        n.ev.nn     = nn;
+        n.ev.engine = engine;
+        n.ev.note   = note;
+        n.ev.flags  = from_midi ? kFlagFromMidi : 0;
+        n.press_us  = now_us_;
+        n.start_odo = odo_ + static_cast<uint32_t>(wait > 0 ? wait : 0);
+        n.start_us  = 0;
+        n.held_us   = 0;
+        n.off_us    = 0;
+        n.seq       = ++live_seq_;
+        n.sounding  = false;
+        n.released  = false;
+        n.active    = true;
+        if(wait <= 0)
+            StartLiveNote(n);
+    }
+
+    void StartLiveNote(LiveNote &n)
+    {
+        // Another live note already sounding on this voice (same pitch, engine):
+        // this one retriggers the voice and takes it over, so the older note's
+        // release mustn't cut it short. (Looped notes work the same way.)
+        for(auto &o : live_notes_)
+            if(&o != &n && o.active && o.sounding && o.ev.engine == n.ev.engine
+               && o.ev.note == n.ev.note)
+                o.active = false;
+
+        n.sounding = true;
+        n.start_us = now_us_;
+        if(n.released) // let go before its grid line: plays as long as it was held
+            n.off_us = now_us_ + n.held_us;
+        if(out_)
+            out_->LiveNoteOn(n.ev);
+    }
+
+    /** Stop a live note now (if it's sounding) and free its slot. */
+    void EndLiveNote(LiveNote &n)
+    {
+        if(n.active && n.sounding && out_)
+            out_->LiveNoteOff(n.ev);
+        n.active = false;
+    }
+
+    /** Sound the live notes whose grid line the playhead has reached. Oldest press
+     *  first, so when two presses of one key land together the newer one sets
+     *  the length (as with looped notes). */
+    void StartDueLiveNotes()
+    {
+        for(;;)
+        {
+            LiveNote *next = nullptr;
+            for(auto &n : live_notes_)
+                if(n.active && !n.sounding && static_cast<int32_t>(odo_ - n.start_odo) >= 0
+                   && (!next || static_cast<int32_t>(n.seq - next->seq) < 0))
+                    next = &n;
+            if(!next)
+                return;
+            StartLiveNote(*next);
+        }
+    }
+
+    /** Stop the live notes whose time is up. */
+    void ReleaseDueLiveNotes()
+    {
+        for(auto &n : live_notes_)
+            if(n.active && n.sounding && n.released
+               && static_cast<int32_t>(now_us_ - n.off_us) >= 0)
+                EndLiveNote(n);
+    }
+
+    /** The grid stopped or started over while live notes wait for a line: a note
+     *  whose key is still down sounds now; one already let go is dropped. */
+    void ResolveWaitingLiveNotes()
+    {
+        for(auto &n : live_notes_)
+        {
+            if(!n.active || n.sounding)
+                continue;
+            if(n.released)
+                n.active = false;
+            else
+                StartLiveNote(n);
+        }
+    }
+
+    Output *out_;
+
+    Event      events_[kMaxEvents];
+    size_t     num_events_;
+    PendingOff pending_[kMaxPendingOffs];
+    LiveNote   live_notes_[kMaxLiveNotes];
+    uint32_t   live_seq_;
+
+    State    state_;
+    bool     running_;
+    bool     full_;
+    int32_t  len_;       // loop length in units (0 = not closed yet)
+    int32_t  pos_;       // playhead within the loop
+    int32_t  scan_from_; // last position already scanned (exclusive), -1 = include 0
+    uint16_t pass_;
+    uint32_t odo_;       // playhead odometer: total units travelled while running
+
+    int32_t  dormant_bars_;       // bars past len_ the step view may edit
+    uint16_t bar_pass_[kMaxBars]; // pass that woke each bar (0 = the take)
+
+    int     record_grid_;
+    int32_t strength_;
+    bool    live_;
+
+    bool     overdub_after_close_;
+
+    bool     sync_;
+    int32_t  beat_phase_;
+    bool     request_clock_reset_;
+
+    bool     have_time_;
+    uint32_t last_timeline_;
+    uint32_t now_us_;
 };
 
-/** Events that aren't erased (erased ones stay in the array for Undo). */
-static size_t live_events(const LoopCore &c)
-{
-    size_t n = 0;
-    for(size_t i = 0; i < c.GetNumEvents(); i++)
-        if(!(c.GetEvent(i).flags & kFlagErased))
-            n++;
-    return n;
-}
-
-static void test_basic_free()
-{
-    printf("-- basic free-clock loop\n");
-    Sim s;
-    s.run_to(100);
-    s.core.ChompiTap(s.timeline());
-    CHECK(s.core.GetState() == State::ARMED, "armed");
-    s.run_to(300); // nothing happens while armed
-    // first note at t=300 (beat 1); held 100 ms
-    s.core.NoteOn(0, 10, 0, 60, false);
-    CHECK(s.core.GetState() == State::RECORDING, "recording");
-    s.run_to(400);
-    s.core.NoteOff(10);
-    // note on beat 2 (t=800), slightly late (+20 ms), held 50 ms
-    s.run_to(820);
-    s.core.NoteOn(0, 11, 2, 62, false);
-    s.run_to(870);
-    s.core.NoteOff(11);
-    // close just before the 2-bar line (2 bars = 4000 ms -> t=4300), tap at 4250
-    s.run_to(4250);
-    s.core.ChompiTap(s.timeline());
-    CHECK(s.core.GetLength() == 2 * kUnitsPerBar, "len 2 bars, got %d", s.core.GetLength());
-    CHECK(s.core.GetState() == State::RECORDING, "still recording tail");
-    // a note played in the tail (t=4280) must be recorded
-    s.run_to(4280);
-    s.core.NoteOn(0, 12, 4, 64, false);
-    s.run_to(4290);
-    s.core.NoteOff(12);
-    s.run_to(4302);
-    CHECK(s.core.GetState() == State::PLAYING, "playing after bar line");
-    // downbeat at wrap (t≈4300)
-    auto d = s.ons_between(4295, 4305, 10);
-    CHECK(d.size() == 1, "downbeat fired on wrap, got %zu", d.size());
-    // beat-2 note was 20 ms late, so it waits for the next 1/16 line:
-    // beat 2 + 1/16 = t 4800 + 125 = 4925
-    s.run_to(5000);
-    auto b2 = s.ons_between(4915, 4935, 11);
-    CHECK(b2.size() == 1, "beat 2 note on the next 16th, got %zu", b2.size());
-    if(b2.size())
-        CHECK(b2[0].t_ms >= 4924 && b2[0].t_ms <= 4926, "beat 2 + 1/16 at %.1f", b2[0].t_ms);
-    // tail note (played at 4280 = 20 ms before the loop end) quantizes to the
-    // downbeat; it was heard live at 4280, so it must NOT flam at 4300...
-    auto tail_now = s.ons_between(4295, 4305, 12);
-    CHECK(tail_now.size() == 0, "no flam on tail note");
-    // ...but it plays on the next pass's downbeat (t=8300)
-    s.run_to(8400);
-    auto tail_next = s.ons_between(8295, 8305, 12);
-    CHECK(tail_next.size() == 1, "tail note on next downbeat, got %zu", tail_next.size());
-    // note-off timing: key 10 held 100 ms
-    double on_t = -1, off_t = -1;
-    for(auto &h : s.rec.hits)
-    {
-        if(h.key == 10 && h.on && h.t_ms > 4200 && on_t < 0)
-            on_t = h.t_ms;
-        if(h.key == 10 && !h.on && on_t > 0 && off_t < 0)
-            off_t = h.t_ms;
-    }
-    CHECK(off_t - on_t > 98 && off_t - on_t < 103, "duration %.1f", off_t - on_t);
-}
-
-static void test_late_close()
-{
-    printf("-- late close rounds down\n");
-    Sim s;
-    s.core.ChompiTap(s.timeline());
-    s.run_to(10);
-    s.core.NoteOn(1, 20, 0, 36, false);
-    s.run_to(60);
-    s.core.NoteOff(20);
-    // 1 bar = 2000 ms; tap 200 ms late (t=2210)
-    s.run_to(2210);
-    s.core.ChompiTap(s.timeline());
-    CHECK(s.core.GetLength() == kUnitsPerBar, "1 bar, got %d", s.core.GetLength());
-    CHECK(s.core.GetState() == State::PLAYING, "playing immediately");
-    // next downbeat at t=4010
-    s.run_to(4100);
-    auto d = s.ons_between(4005, 4015, 20);
-    CHECK(d.size() == 1, "downbeat at 4010, got %zu", d.size());
-}
-
-static void test_press_vs_release()
-{
-    printf("-- close uses the press time, not the release\n");
-    Sim s;
-    s.core.ChompiTap(s.timeline());
-    s.run_to(10);
-    s.core.NoteOn(0, 5, 0, 60, false);
-    s.run_to(20);
-    s.core.NoteOff(5);
-    // pressed at 2900 (1.45 bars -> rounds to 1), processed 300 ms later
-    s.run_to(2900);
-    const uint32_t press = s.timeline();
-    s.run_to(3200);
-    s.core.ChompiTap(press);
-    CHECK(s.core.GetLength() == kUnitsPerBar, "rounded from press time, got %d", s.core.GetLength());
-}
-
-static void test_overdub_undo()
-{
-    printf("-- overdub, undo, clear\n");
-    Sim s;
-    s.core.ChompiTap(s.timeline());
-    s.run_to(10);
-    s.core.NoteOn(0, 1, 0, 60, false);
-    s.run_to(20);
-    s.core.NoteOff(1);
-    s.run_to(2005);
-    s.core.ChompiTap(s.timeline()); // 1 bar
-    s.run_to(2100);
-    s.core.ChompiTap(s.timeline()); // open overdub
-    CHECK(s.core.GetState() == State::OVERDUB, "overdub");
-    s.run_to(2512); // just after beat 2 of pass 2 -> next 16th (960 units)
-    s.core.NoteOn(0, 2, 0, 61, false);
-    s.run_to(2522);
-    s.core.NoteOff(2);
-    s.core.NoteOn(0, 2, 0, 61, false); // same key again (repeat)
-    s.run_to(2530);
-    s.core.NoteOff(2);
-    s.run_to(2600);
-    s.core.ChompiTap(s.timeline()); // close overdub
-    CHECK(s.core.GetState() == State::PLAYING, "playing");
-    CHECK(s.core.GetLength() == kUnitsPerBar, "length unchanged");
-    CHECK(s.core.GetNumEvents() == 3, "3 events, got %zu", s.core.GetNumEvents());
-    s.run_to(6100);
-    // both repeats of key 2 should play on later passes (they quantize to the same 16th,
-    // beat 2 + 1/16 of pass 3 = t 4010 + 625 = 4635)
-    auto r = s.ons_between(4600, 4700, 2);
-    CHECK(r.size() == 2, "repeated note kept, got %zu", r.size());
-    s.core.Undo();
-    CHECK(s.core.GetNumEvents() == 1, "undo removed overdub, got %zu", s.core.GetNumEvents());
-    s.core.Undo();
-    CHECK(s.core.GetState() == State::EMPTY, "undo of first take clears");
-}
-
-static void test_sync_snap()
-{
-    printf("-- sync: start snaps to nearest beat\n");
-    {
-        Sim s;
-        s.core.SetSyncInfo(true, 50); // 50 units after a beat (late)
-        s.core.ChompiTap(s.timeline());
-        s.core.NoteOn(0, 3, 0, 60, false);
-        CHECK(s.core.GetPosition() == 50, "late note sits at +50, got %d", s.core.GetPosition());
-        CHECK(s.core.GetEvent(0).pos == 0, "late first note recorded on the beat, got %d",
-              s.core.GetEvent(0).pos);
-    }
-    {
-        Sim s;
-        s.core.SetLiveQuantize(false); // check the raw (unquantized) wrap
-        s.core.SetSyncInfo(true, 700); // 68 units before the next beat (early)
-        s.core.ChompiTap(s.timeline());
-        s.core.NoteOn(0, 3, 0, 60, false);
-        CHECK(s.core.GetPosition() == -68, "early note sits at -68, got %d", s.core.GetPosition());
-        s.core.NoteOff(3);
-        s.run_to(2100);
-        s.core.ChompiTap(s.timeline());
-        s.run_to(2200);
-        // event should have wrapped to the end of the loop and quantize to 0
-        CHECK(s.core.GetNumEvents() == 1, "1 event");
-        CHECK(s.core.GetEvent(0).pos == kUnitsPerBar - 68, "wrapped pos %d", s.core.GetEvent(0).pos);
-        CHECK(s.core.Quantized(s.core.GetEvent(0)) == 0, "quantizes to downbeat");
-    }
-}
-
-static void test_stop_start()
-{
-    printf("-- stop / start from the top\n");
-    Sim s;
-    s.core.ChompiTap(s.timeline());
-    s.run_to(5);
-    s.core.NoteOn(0, 7, 0, 60, false);
-    s.run_to(15);
-    s.core.NoteOff(7);
-    s.run_to(2005);
-    s.core.ChompiTap(s.timeline());
-    s.run_to(3000);
-    s.core.Stop();
-    const size_t before = s.rec.hits.size();
-    s.run_to(5000);
-    CHECK(s.rec.hits.size() == before, "silent while stopped");
-    s.core.Start();
-    s.step();
-    auto d = s.ons_between(5000, 5002, 7);
-    CHECK(d.size() == 1, "downbeat on restart, got %zu", d.size());
-}
-
-static void test_strength()
-{
-    printf("-- quantize strength (live and playback)\n");
-    for(int live = 0; live < 2; live++)
-    {
-        Sim s;
-        s.core.SetLiveQuantize(live == 1);
-        s.core.SetStrength(50); // 1/16 at 50%
-        s.core.ChompiTap(s.timeline());
-        s.core.NoteOn(0, 1, 0, 60, false);
-        s.run_to(50);
-        s.core.NoteOff(1);
-        s.run_to(500 + 60); // beat 2 + 60 ms (~92 units late; 16th = 192)
-        s.core.NoteOn(0, 2, 0, 60, false);
-        s.run_to(600);
-        s.core.NoteOff(2);
-        s.run_to(2002);
-        s.core.ChompiTap(s.timeline());
-        const Event  &e = s.core.GetEvent(1);
-        const int32_t q = s.core.Quantized(e);
-        const int32_t played = 92; // approx units after beat 2
-        if(live) // pulled halfway toward the NEXT line (beat 2 + 192)
-            CHECK(q > kUnitsPerBeat + played && q < kUnitsPerBeat + 192,
-                  "live: pulled halfway forward to the next 16th: q %d", q);
-        else // pulled halfway toward the nearest line (beat 2)
-            CHECK(q > kUnitsPerBeat && q < kUnitsPerBeat + played,
-                  "playback: pulled halfway toward the grid: q %d", q);
-        if(live)
-            CHECK(e.pos == q, "live: stored position is the quantized one");
-        else
-            CHECK(e.pos > q, "playback: raw timing kept (raw %d, q %d)", e.pos, q);
-    }
-}
-
-
-static void test_overdub_no_flam_and_held()
-{
-    printf("-- overdub: no double hit, held notes wait for release\n");
-    Sim s;
-    s.core.ChompiTap(s.timeline());
-    s.run_to(10);
-    s.core.NoteOn(0, 1, 0, 60, false);
-    s.run_to(20);
-    s.core.NoteOff(1);
-    s.run_to(2005);
-    s.core.ChompiTap(s.timeline()); // 1-bar loop starting t=10
-    s.core.ChompiTap(s.timeline()); // overdub
-    // play 30 ms EARLY for beat 3 (beat 3 = t 1010 + 2000 = 3010): played at 2980
-    s.run_to(2980);
-    s.core.NoteOn(0, 4, 0, 60, false);
-    s.run_to(2990);
-    s.core.NoteOff(4);
-    // it quantizes to 3010 in this same pass -> must not double-hit at 3010
-    s.run_to(3100);
-    CHECK(s.ons_between(3000, 3020, 4).empty(), "no double hit right after live note");
-    s.run_to(5100);
-    CHECK(s.ons_between(5000, 5020, 4).size() == 1, "plays on the next pass");
-    // hold a note across the loop boundary
-    s.run_to(5500);
-    s.core.NoteOn(0, 6, 0, 60, false);
-    s.run_to(8000); // still held after a full pass: must not be replayed yet
-    CHECK(s.ons_between(7400, 7600, 6).empty(), "held note not replayed while held");
-    s.core.NoteOff(6);
-    s.run_to(9600);
-    CHECK(s.ons_between(9400, 9600, 6).size() == 1, "replays after release");
-}
-
-static void test_live_snap()
-{
-    printf("-- live quantize: start stored on the next grid line, length kept\n");
-    Sim s; // live is the default
-    s.core.ChompiTap(s.timeline());
-    s.core.NoteOn(0, 1, 0, 60, false);
-    s.run_to(40);
-    s.core.NoteOff(1);
-    s.run_to(500 + 37); // beat 2, 37 ms late -> waits for the next 16th (768 + 192)
-    s.core.NoteOn(0, 2, 0, 60, false);
-    s.run_to(500 + 37 + 123);
-    s.core.NoteOff(2);
-    s.run_to(2003);
-    s.core.ChompiTap(s.timeline());
-    const Event &e = s.core.GetEvent(1);
-    CHECK(e.pos == kUnitsPerBeat + 192, "stored on beat 2 + 1/16, got %d", e.pos);
-    CHECK(e.dur_us > 121000 && e.dur_us < 125000, "length kept as played: %u", e.dur_us);
-    s.run_to(4600);
-    auto h = s.ons_between(2500, 2700, 2);
-    CHECK(h.size() == 1 && h[0].t_ms >= 2624 && h[0].t_ms <= 2626, "plays on beat 2 + 1/16 of pass 2");
-}
-
-static void test_grid_change_only_new_notes()
-{
-    printf("-- changing the grid only affects notes played afterwards\n");
-    for(int live = 0; live < 2; live++)
-    {
-        Sim s;
-        s.core.SetLiveQuantize(live == 1);
-        s.core.ChompiTap(s.timeline());
-        s.core.NoteOn(0, 1, 0, 60, false);
-        s.run_to(20);
-        s.core.NoteOff(1);
-        s.run_to(2005);
-        s.core.ChompiTap(s.timeline()); // 1 bar
-        s.core.ChompiTap(s.timeline()); // overdub
-        // pass 2 starts at 2000. Play at +700 ms (1075 units) on the 1/16 grid -> 1152
-        s.run_to(2700);
-        s.core.NoteOn(0, 2, 0, 60, false);
-        s.run_to(2710);
-        s.core.NoteOff(2);
-        s.core.SetRecordGrid(3); // switch to 1/8 triplets (256 units)
-        // play at +1300 ms (1997 units): 1/8T grid -> 2048
-        s.run_to(3300);
-        s.core.NoteOn(0, 3, 0, 60, false);
-        s.run_to(3310);
-        s.core.NoteOff(3);
-        const int32_t q2 = s.core.Quantized(s.core.GetEvent(1));
-        const int32_t q3 = s.core.Quantized(s.core.GetEvent(2));
-        CHECK(q2 == 1152, "%s: earlier note stays on its 1/16 line: %d", live ? "live" : "playback", q2);
-        CHECK(q3 == 2048, "%s: new note on the 1/8T grid: %d", live ? "live" : "playback", q3);
-        s.core.SetRecordGrid(kGridSixteenth); // changing back doesn't move the triplet note
-        CHECK(s.core.Quantized(s.core.GetEvent(2)) == 2048, "triplet note stays put");
-    }
-}
-
-static void test_all_grids()
-{
-    printf("-- every grid value\n");
-    const int32_t expect[kNumGrids] = {768, 512, 384, 256, 192, 128, 96, 64, 0};
-    for(int g = 0; g < kNumGrids; g++)
-    {
-        CHECK(kGridUnits[g] == expect[g], "grid %d units", g);
-        if(kGridUnits[g])
-            CHECK(kUnitsPerBar % kGridUnits[g] == 0, "grid %d divides the bar", g);
-        CHECK(kGridNotes[g] == 0 || kUnitsPerBar / kGridNotes[g] == kGridUnits[g], "grid %d notes", g);
-    }
-    // 1/4 triplets: a note just after the third triplet (512 * 2 + 30) waits for the next (1536)
-    Sim s;
-    s.core.SetRecordGrid(1);
-    s.core.ChompiTap(s.timeline());
-    s.core.NoteOn(0, 1, 0, 60, false);
-    s.run_to(10);
-    s.core.NoteOff(1);
-    s.run_to((1024 + 30) / 1.536);
-    s.core.NoteOn(0, 2, 0, 60, false);
-    s.run_to(800);
-    s.core.NoteOff(2);
-    CHECK(s.core.GetEvent(1).pos == 1536, "1/4T snap, got %d", s.core.GetEvent(1).pos);
-    // grid off: raw timing stored
-    s.core.SetRecordGrid(kGridOff);
-    s.run_to(900);
-    s.core.NoteOn(0, 3, 0, 60, false);
-    s.run_to(910);
-    s.core.NoteOff(3);
-    const int32_t raw = s.core.GetEvent(2).pos;
-    CHECK(raw % 64 != 0 || raw % 192 != 0, "off: unsnapped (%d)", raw);
-}
-
-static void test_live_sync_early()
-{
-    printf("-- live quantize with an early first note in sync mode\n");
-    Sim s;
-    s.core.SetSyncInfo(true, 700); // 68 units before the beat
-    s.core.ChompiTap(s.timeline());
-    s.core.NoteOn(0, 3, 0, 60, false);
-    CHECK(s.core.GetEvent(0).pos == 0, "snapped onto the beat, got %d", s.core.GetEvent(0).pos);
-}
-
-// ---------------- live notes: LoopCore sounds the notes you play ----------------
-
-/** A 1-bar loop starting at t=0, playing from t=2000 (pass 2). 120 BPM:
- *  beat = 500 ms, 1/16 = 125 ms. */
-static void one_bar_loop(Sim &s)
-{
-    s.core.ChompiTap(s.timeline());
-    s.core.NoteOn(0, 1, 0, 60, false, true);
-    s.run_to(20);
-    s.core.NoteOff(1);
-    s.run_to(1990);
-    s.core.ChompiTap(s.timeline()); // close: 1 bar
-    s.run_to(2000);
-}
-
-/** At 78.125 BPM the simulated clock moves exactly 1 unit per ms, so a hit can land
- *  exactly on a grid line. 1 beat = 768 ms, 1/16 = 192 ms, 1 bar = 3072 ms.
- *  A 1-bar loop starting at t=1 (the sim's clock starts counting on its first tick),
- *  playing from t=3073 (pass 2). */
-static void one_bar_loop_exact(Sim &s)
-{
-    s.bpm = 78.125;
-    s.step(); // t=1
-    s.core.ChompiTap(s.timeline());
-    s.core.NoteOn(0, 1, 0, 60, false, true);
-    s.run_to(20);
-    s.core.NoteOff(1);
-    s.run_to(3060);
-    s.core.ChompiTap(s.timeline()); // close: 1 bar
-    s.run_to(3073);
-}
-
-static void test_live_hit_waits_for_next_line()
-{
-    printf("-- live hit: waits for the next grid line, sounds once, length kept\n");
-    Sim s;
-    one_bar_loop(s);
-    s.core.ChompiTap(s.timeline()); // overdub
-    // beat 2 of pass 2 is t=2500. Play 20 ms AFTER it: must wait for 2625.
-    s.run_to(2520);
-    s.core.NoteOn(0, 5, 0, 60, false, true);
-    s.run_to(2580);
-    CHECK(s.first_on(5) < 0, "silent before the grid line");
-    CHECK(s.core.NoteOff(5), "LoopCore stops the note it's sounding"); // held 60 ms
-    s.run_to(2700);
-    auto h = s.ons_between(2500, 2700, 5);
-    CHECK(h.size() == 1, "sounds exactly once, got %zu", h.size());
-    if(h.size())
-    {
-        CHECK(h[0].t_ms >= 2624 && h[0].t_ms <= 2626, "on the next 16th, at %.1f", h[0].t_ms);
-        CHECK(h[0].live, "sounded as a live note");
-    }
-    const double on = s.first_on(5), off = s.first_off(5);
-    CHECK(off - on > 58 && off - on < 62, "length as held (60 ms): %.1f", off - on);
-    CHECK(s.core.GetEvent(s.core.GetNumEvents() - 1).pos == kUnitsPerBeat + 192,
-          "recorded where it sounded");
-    CHECK(s.core.GetNumLiveNotes() == 0, "nothing left sounding");
-    // next pass: same place, once, as a looped note
-    s.run_to(4700);
-    auto n = s.ons_between(4500, 4700, 5);
-    CHECK(n.size() == 1 && n[0].t_ms >= 4624 && n[0].t_ms <= 4626 && !n[0].live,
-          "next pass at 4625 from the loop");
-}
-
-static void test_live_hit_on_the_line()
-{
-    printf("-- live hit exactly on a line sounds right away\n");
-    Sim s;
-    one_bar_loop_exact(s);
-    s.run_to(3841); // beat 2 of pass 2
-    CHECK(s.core.GetPosition() == kUnitsPerBeat, "test setup: on beat 2 (%d)", s.core.GetPosition());
-    s.core.NoteOn(0, 6, 0, 60, false, true);
-    CHECK(s.first_on(6) == 3841, "immediate, at %.1f", s.first_on(6));
-    s.run_to(3881);
-    s.core.NoteOff(6);
-    CHECK(s.first_off(6) == 3881, "released on key up, at %.1f", s.first_off(6));
-    // one unit (1 ms) late: waits a whole 1/16
-    s.run_to(4034); // 1/16 line at 4033
-    s.core.NoteOn(0, 7, 0, 60, false, true);
-    s.run_to(4300);
-    CHECK(s.first_on(7) == 4225, "1 unit late -> next 16th (4225), at %.1f", s.first_on(7));
-}
-
-static void test_live_hit_while_playing_not_recorded()
-{
-    printf("-- live hit while just playing: quantized, not recorded\n");
-    Sim s;
-    one_bar_loop(s);
-    const size_t n = s.core.GetNumEvents();
-    s.run_to(2810); // 60 ms after the 16th at 2750 -> next is 2875
-    s.core.NoteOn(0, 7, 0, 60, false, true);
-    s.run_to(2830);
-    s.core.NoteOff(7);
-    s.run_to(3000);
-    const double on = s.first_on(7);
-    CHECK(on >= 2874 && on <= 2876, "on the next 16th, at %.1f", on);
-    CHECK(s.core.GetNumEvents() == n, "nothing recorded");
-}
-
-static void test_live_quantize_off_is_immediate()
-{
-    printf("-- live quantize off: notes sound immediately, pulled to the grid on playback\n");
-    Sim s;
-    s.core.SetLiveQuantize(false);
-    one_bar_loop(s);
-    s.core.ChompiTap(s.timeline()); // overdub
-    s.run_to(2520);                 // 20 ms after beat 2
-    s.core.NoteOn(0, 8, 0, 60, false, true);
-    CHECK(s.first_on(8) == 2520, "immediate, at %.1f", s.first_on(8));
-    s.run_to(2560);
-    s.core.NoteOff(8);
-    CHECK(s.first_off(8) == 2560, "released on key up, at %.1f", s.first_off(8));
-    // next pass: pulled back to the nearest 16th (beat 2, t=4500)
-    s.run_to(4700);
-    auto n = s.ons_between(4400, 4700, 8);
-    CHECK(n.size() == 1 && n[0].t_ms >= 4499 && n[0].t_ms <= 4501, "playback on beat 2");
-}
-
-static void test_grid_off_is_immediate()
-{
-    printf("-- grid off: notes sound immediately\n");
-    Sim s;
-    one_bar_loop(s);
-    s.core.SetRecordGrid(kGridOff);
-    s.run_to(2520);
-    s.core.NoteOn(0, 8, 0, 60, false, true);
-    CHECK(s.first_on(8) == 2520, "immediate, at %.1f", s.first_on(8));
-}
-
-static void test_transport_stopped_is_immediate()
-{
-    printf("-- transport stopped / no loop: notes sound immediately\n");
-    Sim s;
-    s.run_to(123);
-    s.core.NoteOn(0, 11, 0, 60, false, true);
-    CHECK(s.first_on(11) == 123, "immediate");
-    s.run_to(200);
-    CHECK(s.core.NoteOff(11), "LoopCore stops it");
-    CHECK(s.first_off(11) == 200, "released on key up");
-    CHECK(s.core.GetNumLiveNotes() == 0, "nothing left sounding");
-}
-
-static void test_first_note_free_is_immediate()
-{
-    printf("-- first note while armed (internal clock) is beat 1: immediate\n");
-    Sim s;
-    s.run_to(77);
-    s.core.ChompiTap(s.timeline());
-    s.run_to(333);
-    s.core.NoteOn(0, 12, 0, 60, false, true);
-    CHECK(s.first_on(12) == 333, "immediate, at %.1f", s.first_on(12));
-    CHECK(s.core.GetEvent(0).pos == 0, "recorded on beat 1");
-}
-
-static void test_first_note_sync()
-{
-    printf("-- first note while armed (MIDI clock): early waits for the beat, late sounds now\n");
-    {
-        Sim s;
-        s.core.SetSyncInfo(true, 700); // 68 units (~44 ms) before the beat
-        s.core.ChompiTap(s.timeline());
-        s.core.NoteOn(0, 13, 0, 60, false, true);
-        s.run_to(30);
-        CHECK(s.first_on(13) < 0, "early: not yet");
-        s.run_to(60);
-        const double on = s.first_on(13);
-        CHECK(on >= 44 && on <= 46, "early: on the beat (~44 ms), at %.1f", on);
-        CHECK(s.core.GetEvent(0).pos == 0, "early: recorded on the beat");
-    }
-    {
-        Sim s;
-        s.run_to(10);
-        s.core.SetSyncInfo(true, 50); // 50 units (~33 ms) after the beat
-        s.core.ChompiTap(s.timeline());
-        s.core.NoteOn(0, 13, 0, 60, false, true);
-        CHECK(s.first_on(13) == 10, "late: sounds right away, at %.1f", s.first_on(13));
-        CHECK(s.core.GetEvent(0).pos == 0, "late: recorded on the beat (nearest), got %d",
-              s.core.GetEvent(0).pos);
-    }
-}
-
-static void test_released_before_line()
-{
-    printf("-- released before its grid line: still plays, for as long as held\n");
-    Sim s;
-    one_bar_loop(s);
-    s.core.SetRecordGrid(0); // 1/4 notes
-    s.run_to(2550); // 50 ms after beat 2 -> waits for beat 3 (3000)
-    s.core.NoteOn(0, 14, 0, 60, false, true);
-    s.run_to(2580);
-    CHECK(s.core.NoteOff(14), "LoopCore stops it"); // held 30 ms
-    s.run_to(3100);
-    const double on = s.first_on(14), off = s.first_off(14);
-    CHECK(on >= 2999 && on <= 3001, "on beat 3, at %.1f", on);
-    CHECK(off - on > 28 && off - on < 32, "length as held (30 ms): %.1f", off - on);
-}
-
-static void test_stop_while_waiting()
-{
-    printf("-- stop while a note waits: held -> sounds now, released -> dropped\n");
-    Sim s;
-    one_bar_loop(s);
-    s.core.SetRecordGrid(0);
-    s.run_to(2550);
-    s.core.NoteOn(0, 15, 0, 60, false, true); // held
-    s.core.NoteOn(0, 16, 0, 60, false, true);
-    s.run_to(2560);
-    s.core.NoteOff(16);                       // released
-    s.run_to(2600);
-    s.core.Stop();
-    CHECK(s.first_on(15) == 2600, "held note sounds at stop, at %.1f", s.first_on(15));
-    s.run_to(3500);
-    CHECK(s.first_on(16) < 0, "released note dropped");
-    s.core.NoteOff(15); // held 950 ms, sounding from 2600 -> released at 3550
-    s.run_to(3600);
-    CHECK(s.first_off(15) == 3550, "held length counted from when it sounded, at %.1f",
-          s.first_off(15));
-    CHECK(s.core.GetNumLiveNotes() == 0, "nothing left sounding");
-}
-
-static void test_tail_note_at_close()
-{
-    printf("-- note played just before the bar line while recording: one hit on the downbeat\n");
-    Sim s;
-    s.core.ChompiTap(s.timeline());
-    s.core.NoteOn(0, 1, 0, 60, false, true);
-    s.run_to(20);
-    s.core.NoteOff(1);
-    s.run_to(1950);
-    s.core.ChompiTap(s.timeline()); // close: 1 bar, ends at 2000
-    s.run_to(1980);
-    s.core.NoteOn(0, 17, 0, 60, false, true);
-    s.run_to(1990);
-    s.core.NoteOff(17);
-    s.run_to(2100);
-    auto h = s.ons_between(1900, 2100, 17);
-    CHECK(h.size() == 1, "one hit, got %zu", h.size());
-    if(h.size())
-        CHECK(h[0].t_ms >= 1999 && h[0].t_ms <= 2001, "on the downbeat, at %.1f", h[0].t_ms);
-    s.run_to(4100);
-    CHECK(s.ons_between(3990, 4010, 17).size() == 1, "and on the next downbeat");
-}
-
-static void test_held_note_and_looped_note_stay_apart()
-{
-    printf("-- a held key and a looped note on the same key don't cut each other\n");
-    Sim s;
-    one_bar_loop(s); // key 1 loops on every downbeat (t~2000, ~4000, ...) for 20 ms
-    // hold key 1 by hand from just before the next downbeat until well after
-    s.run_to(3800);
-    s.core.SetRecordGrid(kGridOff); // so it sounds right away
-    s.core.NoteOn(0, 1, 0, 60, false, true);
-    CHECK(s.first_on(1, 3800, 1) == 3800, "live note on at 3800");
-    s.run_to(4300); // the looped note plays on the downbeat and ends 20 ms later
-    const double loop_on = s.first_on(1, 3990, 0), loop_off = s.first_off(1, 3990, 0);
-    CHECK(loop_on >= 3999 && loop_on <= 4002, "looped note plays on the downbeat, at %.1f", loop_on);
-    CHECK(loop_off - loop_on > 18 && loop_off - loop_on < 22,
-          "looped note ends 20 ms later with a loop-note off: %.1f", loop_off - loop_on);
-    CHECK(s.first_off(1, 3800, 1) < 0, "the held live note is still on");
-    s.core.NoteOff(1);
-    CHECK(s.first_off(1, 3800, 1) == 4300, "live note off only when the key comes up");
-}
-
-static void test_same_key_twice_newer_sets_length()
-{
-    printf("-- two quick presses of one key on the same grid line: newer sets the length\n");
-    Sim s;
-    one_bar_loop(s);
-    s.core.SetRecordGrid(0); // 1/4: both wait for beat 3 (t=3000)
-    s.run_to(2550);
-    s.core.NoteOn(0, 18, 0, 60, false, true);
-    s.run_to(2570);
-    s.core.NoteOff(18); // held 20 ms
-    s.run_to(2600);
-    s.core.NoteOn(0, 18, 0, 60, false, true);
-    s.run_to(2680);
-    s.core.NoteOff(18); // held 80 ms
-    s.run_to(3200);
-    auto on = s.ons_between(2999, 3003, 18);
-    CHECK(on.size() == 2 && on[0].t_ms == on[1].t_ms, "both start on beat 3 (one retrigger)");
-    CHECK(s.count(18, false, true) == 1, "stopped once, got %zu", s.count(18, false, true));
-    if(on.size())
-    {
-        const double len = s.first_off(18, on[0].t_ms, 1) - on[0].t_ms;
-        CHECK(len > 78 && len < 82, "lasts the newer press's 80 ms: %.1f", len);
-    }
-}
-
-static void test_lost_release_is_cleaned_up()
-{
-    printf("-- a key pressed again after its release went missing: no stuck note\n");
-    Sim s;
-    s.run_to(100);
-    s.core.NoteOn(0, 19, 0, 60, false, true); // its release never arrives
-    s.run_to(200);
-    s.core.NoteOn(0, 19, 0, 60, false, true); // pressed again
-    CHECK(s.count(19, false, true) == 1, "the old one was stopped first");
-    s.run_to(250);
-    CHECK(s.core.NoteOff(19), "the new one is stopped by LoopCore");
-    CHECK(s.count(19, true, true) == 2 && s.count(19, false, true) == 2, "every on has an off");
-    CHECK(s.core.GetNumLiveNotes() == 0, "nothing left sounding");
-}
-
-static void test_same_key_two_pitches()
-{
-    printf("-- one key recorded at two pitches: both notes get their own off\n");
-    Sim s;
-    s.core.SetRecordGrid(kGridOff); // keep the played timing
-    s.core.ChompiTap(s.timeline());
-    s.core.NoteOn(0, 1, 0, 60, false, true); // key 1: note 60
-    s.run_to(300);
-    s.core.NoteOff(1);
-    s.run_to(400);
-    s.core.NoteOn(0, 1, 12, 72, false, true); // key 1 again, an octave up: note 72
-    s.run_to(500);
-    s.core.NoteOff(1);
-    s.run_to(2000);
-    s.core.ChompiTap(s.timeline()); // 1 bar
-    // pass 2: note 60 plays at 2000 for 300 ms, note 72 at 2400 for 100 ms
-    s.run_to(2700);
-    size_t off60 = 0, off72 = 0;
-    for(auto &h : s.rec.hits)
-        if(!h.on && !h.live && h.t_ms >= 2000)
-            (h.note == 60 ? off60 : off72)++;
-    CHECK(off60 == 1 && off72 == 1, "an off for each pitch (60: %zu, 72: %zu)", off60, off72);
-}
-
-static void test_same_key_two_pitches_overlapping()
-{
-    printf("-- one key at two pitches, overlapping: the earlier pitch is still released\n");
-    Sim s;
-    s.core.SetRecordGrid(kGridOff);
-    s.core.ChompiTap(s.timeline());
-    s.core.NoteOn(0, 1, 0, 60, false, true); // note 60, held 600 ms
-    s.run_to(300);
-    s.core.NoteOn(0, 1, 12, 72, false, true); // same key, note 72, while 60 still sounds
-    s.run_to(400);
-    s.core.NoteOff(1); // releases the most recent press (72)
-    s.run_to(600);
-    s.core.NoteOff(1); // releases 60 (its live note was superseded, so this is a no-op)
-    s.run_to(2000);
-    s.core.ChompiTap(s.timeline()); // 1 bar
-    s.run_to(2800);
-    // on playback: 60 from 2000 to 2600, 72 from 2300 to 2400. Both must end.
-    double off60 = -1, off72 = -1;
-    for(auto &h : s.rec.hits)
-        if(!h.on && !h.live && h.t_ms >= 2000)
-        {
-            if(h.note == 60 && off60 < 0) off60 = h.t_ms;
-            if(h.note == 72 && off72 < 0) off72 = h.t_ms;
-        }
-    CHECK(off72 >= 2399 && off72 <= 2401, "note 72 off at ~2400, got %.1f", off72);
-    CHECK(off60 >= 2599 && off60 <= 2601, "note 60 off at ~2600 (not lost), got %.1f", off60);
-}
-
-static void test_noteoff_return_values()
-{
-    printf("-- NoteOff says whether LoopCore was sounding the note\n");
-    Sim s;
-    s.core.ChompiTap(s.timeline());
-    s.core.NoteOn(0, 20, 0, 60, false); // sounded by something else (record only)
-    s.run_to(50);
-    CHECK(!s.core.NoteOff(20), "record-only note: caller stops it");
-    CHECK(!s.core.NoteOff(21), "unknown key: caller stops it");
-    s.core.NoteOn(0, 22, 0, 60, true, true); // a MIDI note LoopCore sounds (on the next 16th)
-    s.run_to(60);
-    CHECK(s.core.NoteOff(22), "LoopCore stops it");
-    s.run_to(300);
-    CHECK(s.count(22, true, true) == 1 && s.count(22, false, true) == 1, "one on, one off");
-}
-
-// ---------------- step view edits ----------------
-
-static void test_step_insert_erase_undo()
-{
-    printf("-- step view: insert a note, erase a step, undo both\n");
-    Sim s;
-    one_bar_loop(s); // key 1 on the downbeat (pass 1); pass 2 from t=2000
-    const int32_t g = kGridUnits[kGridSixteenth];
-    // place key 5 on beat 3 (step 8) for one 16th (125 ms)
-    s.core.BeginEditPass();
-    CHECK(s.core.InsertNote(0, 5, 0, 64, 8 * g, 125000, kGridSixteenth), "inserted");
-    CHECK(s.core.HasNotesIn(0, 8 * g, 9 * g), "step 8 has a note");
-    CHECK(!s.core.HasNotesIn(1, 8 * g, 9 * g), "not for the other engine");
-    CHECK(!s.core.HasNotesIn(0, 9 * g, 10 * g), "step 9 is empty");
-    CHECK(s.core.StepMask(0, 0, g, 16) == ((1u << 0) | (1u << 8)), "mask: steps 0 and 8, got %x",
-          s.core.StepMask(0, 0, g, 16));
-    CHECK(s.core.StepMask(1, 0, g, 16) == 0, "other engine: nothing");
-    s.run_to(3200);
-    const double on = s.first_on(5), off = s.first_off(5);
-    CHECK(on >= 2999 && on <= 3001, "plays on beat 3 of this pass, at %.1f", on);
-    CHECK(off - on > 123 && off - on < 127, "one 16th long: %.1f", off - on);
-    // next pass (downbeat at 4000): erase step 0, the recorded key 1
-    s.run_to(4200);
-    s.core.BeginEditPass();
-    CHECK(s.core.EraseRange(0, 0, g) == 1, "erased one note");
-    CHECK(s.core.StepMask(0, 0, g, 16) == (1u << 8), "mask after the erase");
-    CHECK(live_events(s.core) == 1 && s.core.GetNumEvents() == 2, "erased note kept, silent");
-    s.run_to(6200);
-    CHECK(s.ons_between(5990, 6010, 1).empty(), "erased note silent on the next pass");
-    CHECK(s.ons_between(4990, 5010, 5).size() == 1, "inserted note still plays");
-    s.core.Undo(); // the erase
-    CHECK(s.core.StepMask(0, 0, g, 16) == ((1u << 0) | (1u << 8)), "undo brings the erased note back");
-    s.run_to(8200);
-    CHECK(s.ons_between(7990, 8010, 1).size() == 1, "restored note plays again");
-    s.core.Undo(); // the insert
-    CHECK(s.core.StepMask(0, 0, g, 16) == (1u << 0), "undo removes the inserted note, not the take");
-    CHECK(live_events(s.core) == 1, "one note left");
-    CHECK(s.core.GetState() == State::PLAYING, "still a loop");
-    s.core.Undo(); // the take
-    CHECK(s.core.GetState() == State::EMPTY, "undoing the take clears");
-}
-
-static void test_step_view_creates_a_loop()
-{
-    printf("-- step view with no loop: the first placed note makes a 1-bar loop\n");
-    const int32_t g = kGridUnits[kGridSixteenth];
-    { // transport stopped: the loop starts now, like a first note would
-        Sim s;
-        s.run_to(100);
-        CHECK(!s.core.IsRunning(), "test setup: stopped");
-        s.core.EnsureLoop(0);
-        CHECK(s.core.GetState() == State::PLAYING && s.core.GetLength() == kUnitsPerBar
-                  && s.core.IsRunning() && s.core.GetPosition() == 0,
-              "1-bar loop, playing from its start");
-        CHECK(s.core.ConsumeClockResetRequest(), "internal clock realigns to it");
-        s.core.BeginEditPass();
-        CHECK(s.core.InsertNote(0, 3, 0, 62, 4 * g, 100000, kGridSixteenth), "beat 2 placed");
-        CHECK(s.core.InsertNote(0, 4, 0, 63, 0, 100000, kGridSixteenth), "downbeat placed");
-        s.core.EnsureLoop(500); // a second call changes nothing
-        CHECK(s.core.GetLength() == kUnitsPerBar && live_events(s.core) == 2, "unchanged by EnsureLoop");
-        s.run_to(2200);
-        CHECK(s.ons_between(100, 103, 4).size() == 1, "downbeat note sounds right away");
-        CHECK(s.first_on(3) >= 599 && s.first_on(3) <= 601, "beat 2 at 600, at %.1f", s.first_on(3));
-        CHECK(s.ons_between(2099, 2102, 4).size() == 1, "downbeat again on the wrap");
-    }
-    { // transport running without a loop: the loop started at the last bar line
-        Sim s;
-        s.core.Start();
-        s.run_to(700); // 1075 units into the bar
-        s.core.EnsureLoop(1075);
-        CHECK(s.core.GetState() == State::PLAYING && s.core.GetPosition() == 1075,
-              "loop picks up the bar phase, pos %d", s.core.GetPosition());
-        CHECK(!s.core.ConsumeClockResetRequest(), "clock not touched");
-        s.core.BeginEditPass();
-        s.core.InsertNote(0, 6, 0, 65, 0, 100000, kGridSixteenth);
-        s.run_to(2100);
-        // the bar line is (3072 - 1075) units = 1300 ms away: t=2000
-        CHECK(s.first_on(6) >= 1999 && s.first_on(6) <= 2002, "plays on the bar line, at %.1f",
-              s.first_on(6));
-    }
-}
-
-static void test_dormant_bars()
-{
-    printf("-- dormant bar: ignored until a note lands in it, then part of the loop, undo shortens\n");
-    Sim s;
-    one_bar_loop(s); // key 1 on the downbeat; 1 bar = 2000 ms; pass 2 from t=2000
-    const int32_t g = kGridUnits[kGridSixteenth];
-    s.run_to(2100);
-    CHECK(s.core.AppendDormantBar(), "appended");
-    CHECK(s.core.GetLength() == kUnitsPerBar && s.core.GetDormantBars() == 1
-              && s.core.EditLength() == 2 * kUnitsPerBar,
-          "loop still 1 bar, edit length 2 bars");
-    s.run_to(4200); // the loop must still wrap at 1 bar (downbeat at 4000)
-    CHECK(s.ons_between(3990, 4010, 1).size() == 1, "still wraps at the old length");
-    // place a note on beat 2 of the dormant bar: the bar joins the loop
-    s.core.BeginEditPass();
-    CHECK(s.core.InsertNote(0, 5, 0, 64, kUnitsPerBar + 4 * g, 100000, kGridSixteenth), "placed");
-    CHECK(s.core.GetLength() == 2 * kUnitsPerBar && s.core.GetDormantBars() == 0, "loop is 2 bars now");
-    // pass 3 started at 4000: bar 2 runs 6000-8000, the note at 6500, next downbeat 8000
-    s.run_to(8200);
-    CHECK(s.ons_between(5990, 6010, 1).empty(), "no downbeat at the old wrap point");
-    CHECK(s.first_on(5, 6000) >= 6499 && s.first_on(5, 6000) <= 6501, "placed note at 6500, at %.1f",
-          s.first_on(5, 6000));
-    CHECK(s.ons_between(7990, 8010, 1).size() == 1, "downbeat at the new wrap point");
-    // undo the placement: the bar closes again (and stays dormant)
-    s.core.Undo();
-    CHECK(s.core.GetLength() == kUnitsPerBar && s.core.GetDormantBars() == 1,
-          "undo shortens to 1 bar, bar dormant again (len %d, dormant %d)", s.core.GetLength(),
-          s.core.GetDormantBars());
-    CHECK(s.core.GetPosition() < kUnitsPerBar, "playhead inside the loop");
-    s.run_to(12200);
-    CHECK(s.ons_between(9990, 10010, 1).size() == 1 && s.ons_between(11990, 12010, 1).size() == 1,
-          "wraps every bar again");
-    CHECK(s.first_on(5, 8300) < 0, "placed note gone");
-    // trim drops it
-    s.core.TrimDormantBars(0);
-    CHECK(s.core.GetDormantBars() == 0 && s.core.EditLength() == kUnitsPerBar, "dropped");
-    // no room: the cap
-    for(int i = 0; i < kMaxBars; i++)
-        s.core.AppendDormantBar();
-    CHECK(s.core.GetDormantBars() == kMaxBars - 1, "capped at kMaxBars in total, got %d",
-          s.core.GetDormantBars());
-}
-
-static void test_ensure_loop_bars()
-{
-    printf("-- step view with no loop: seeded with enough bars to fill the window\n");
-    Sim s;
-    s.run_to(50);
-    s.core.EnsureLoop(0, 4); // 1/4 grid: 4 steps a bar, 15 keys -> 4 bars
-    CHECK(s.core.GetState() == State::PLAYING && s.core.GetLength() == 4 * kUnitsPerBar,
-          "4-bar loop, got %d", s.core.GetLength());
-    s.core.BeginEditPass();
-    CHECK(s.core.InsertNote(0, 3, 0, 62, 3 * kUnitsPerBar, 100000, 0), "note in bar 4");
-    s.run_to(8200); // bar 4 starts 6000 ms after the loop started (t=50)
-    CHECK(s.first_on(3) >= 6049 && s.first_on(3) <= 6052, "plays in bar 4, at %.1f", s.first_on(3));
-    CHECK(s.core.GetDormantBars() == 0, "nothing dormant");
-    // a dormant bar on a multi-bar loop, woken by a note two bars out
-    s.core.AppendDormantBar();
-    s.core.AppendDormantBar();
-    CHECK(s.core.GetDormantBars() == 2, "two dormant");
-    s.core.BeginEditPass();
-    CHECK(s.core.InsertNote(0, 4, 0, 63, 5 * kUnitsPerBar + 10, 100000, 0), "note in the 6th bar");
-    CHECK(s.core.GetLength() == 6 * kUnitsPerBar && s.core.GetDormantBars() == 0,
-          "both bars woke (len %d)", s.core.GetLength());
-    s.core.Undo();
-    CHECK(s.core.GetLength() == 4 * kUnitsPerBar && s.core.GetDormantBars() == 2,
-          "undo closes both again (len %d, dormant %d)", s.core.GetLength(), s.core.GetDormantBars());
-}
-
-static void test_start_at()
-{
-    printf("-- StartAt: start a loop partway through, or with its downbeat delayed\n");
-    Sim s;
-    one_bar_loop(s); // key 1 on the downbeat; 1 bar = 2000 ms; pass 2 from t=2000
-    s.run_to(3000);
-    s.core.Stop();
-    s.run_to(3100);
-    // two beats in: the downbeat comes two beats (1000 ms) from now
-    s.core.StartAt(2 * kUnitsPerBeat);
-    CHECK(s.core.IsRunning() && s.core.GetPosition() == 2 * kUnitsPerBeat, "running at beat 3, pos %d",
-          s.core.GetPosition());
-    s.run_to(4200);
-    CHECK(s.ons_between(3100, 4090, 1).empty(), "nothing before the downbeat");
-    CHECK(s.ons_between(4095, 4105, 1).size() == 1, "downbeat 1000 ms after starting at beat 3");
-    // a position past the end wraps
-    s.core.Stop();
-    s.core.StartAt(kUnitsPerBar + kUnitsPerBeat);
-    CHECK(s.core.GetPosition() == kUnitsPerBeat, "wrapped to beat 2, pos %d", s.core.GetPosition());
-    // a negative position delays the downbeat, as Start does
-    s.core.Stop();
-    s.run_to(5000);
-    s.core.StartAt(-kUnitsPerBeat); // downbeat one beat (500 ms) from now
-    s.run_to(5600);
-    CHECK(s.ons_between(5495, 5505, 1).size() == 1, "downbeat one beat later");
-    // starting exactly on a note plays it
-    s.core.Stop();
-    s.run_to(6000);
-    s.core.StartAt(0);
-    s.step();
-    CHECK(s.ons_between(6000, 6002, 1).size() == 1, "note on the start point plays");
-}
-
-int main()
-{
-    test_live_snap();
-    test_grid_change_only_new_notes();
-    test_all_grids();
-    test_live_sync_early();
-    test_overdub_no_flam_and_held();
-    test_basic_free();
-    test_late_close();
-    test_press_vs_release();
-    test_overdub_undo();
-    test_sync_snap();
-    test_stop_start();
-    test_strength();
-    test_live_hit_waits_for_next_line();
-    test_live_hit_on_the_line();
-    test_live_hit_while_playing_not_recorded();
-    test_live_quantize_off_is_immediate();
-    test_grid_off_is_immediate();
-    test_transport_stopped_is_immediate();
-    test_first_note_free_is_immediate();
-    test_first_note_sync();
-    test_released_before_line();
-    test_stop_while_waiting();
-    test_tail_note_at_close();
-    test_held_note_and_looped_note_stay_apart();
-    test_same_key_twice_newer_sets_length();
-    test_lost_release_is_cleaned_up();
-    test_same_key_two_pitches();
-    test_same_key_two_pitches_overlapping();
-    test_noteoff_return_values();
-    test_step_insert_erase_undo();
-    test_step_view_creates_a_loop();
-    test_dormant_bars();
-    test_ensure_loop_bars();
-    test_start_at();
-    printf(failures ? "\n%d FAILURE(S)\n" : "\nall tests passed\n", failures);
-    return failures ? 1 : 0;
-}
+} // namespace looper

@@ -927,6 +927,108 @@ static void test_step_view_creates_a_loop()
     }
 }
 
+static void test_dormant_bars()
+{
+    printf("-- dormant bar: ignored until a note lands in it, then part of the loop, undo shortens\n");
+    Sim s;
+    one_bar_loop(s); // key 1 on the downbeat; 1 bar = 2000 ms; pass 2 from t=2000
+    const int32_t g = kGridUnits[kGridSixteenth];
+    s.run_to(2100);
+    CHECK(s.core.AppendDormantBar(), "appended");
+    CHECK(s.core.GetLength() == kUnitsPerBar && s.core.GetDormantBars() == 1
+              && s.core.EditLength() == 2 * kUnitsPerBar,
+          "loop still 1 bar, edit length 2 bars");
+    s.run_to(4200); // the loop must still wrap at 1 bar (downbeat at 4000)
+    CHECK(s.ons_between(3990, 4010, 1).size() == 1, "still wraps at the old length");
+    // place a note on beat 2 of the dormant bar: the bar joins the loop
+    s.core.BeginEditPass();
+    CHECK(s.core.InsertNote(0, 5, 0, 64, kUnitsPerBar + 4 * g, 100000, kGridSixteenth), "placed");
+    CHECK(s.core.GetLength() == 2 * kUnitsPerBar && s.core.GetDormantBars() == 0, "loop is 2 bars now");
+    // pass 3 started at 4000: bar 2 runs 6000-8000, the note at 6500, next downbeat 8000
+    s.run_to(8200);
+    CHECK(s.ons_between(5990, 6010, 1).empty(), "no downbeat at the old wrap point");
+    CHECK(s.first_on(5, 6000) >= 6499 && s.first_on(5, 6000) <= 6501, "placed note at 6500, at %.1f",
+          s.first_on(5, 6000));
+    CHECK(s.ons_between(7990, 8010, 1).size() == 1, "downbeat at the new wrap point");
+    // undo the placement: the bar closes again (and stays dormant)
+    s.core.Undo();
+    CHECK(s.core.GetLength() == kUnitsPerBar && s.core.GetDormantBars() == 1,
+          "undo shortens to 1 bar, bar dormant again (len %d, dormant %d)", s.core.GetLength(),
+          s.core.GetDormantBars());
+    CHECK(s.core.GetPosition() < kUnitsPerBar, "playhead inside the loop");
+    s.run_to(12200);
+    CHECK(s.ons_between(9990, 10010, 1).size() == 1 && s.ons_between(11990, 12010, 1).size() == 1,
+          "wraps every bar again");
+    CHECK(s.first_on(5, 8300) < 0, "placed note gone");
+    // trim drops it
+    s.core.TrimDormantBars(0);
+    CHECK(s.core.GetDormantBars() == 0 && s.core.EditLength() == kUnitsPerBar, "dropped");
+    // no room: the cap
+    for(int i = 0; i < kMaxBars; i++)
+        s.core.AppendDormantBar();
+    CHECK(s.core.GetDormantBars() == kMaxBars - 1, "capped at kMaxBars in total, got %d",
+          s.core.GetDormantBars());
+}
+
+static void test_ensure_loop_bars()
+{
+    printf("-- step view with no loop: seeded with enough bars to fill the window\n");
+    Sim s;
+    s.run_to(50);
+    s.core.EnsureLoop(0, 4); // 1/4 grid: 4 steps a bar, 15 keys -> 4 bars
+    CHECK(s.core.GetState() == State::PLAYING && s.core.GetLength() == 4 * kUnitsPerBar,
+          "4-bar loop, got %d", s.core.GetLength());
+    s.core.BeginEditPass();
+    CHECK(s.core.InsertNote(0, 3, 0, 62, 3 * kUnitsPerBar, 100000, 0), "note in bar 4");
+    s.run_to(8200); // bar 4 starts 6000 ms after the loop started (t=50)
+    CHECK(s.first_on(3) >= 6049 && s.first_on(3) <= 6052, "plays in bar 4, at %.1f", s.first_on(3));
+    CHECK(s.core.GetDormantBars() == 0, "nothing dormant");
+    // a dormant bar on a multi-bar loop, woken by a note two bars out
+    s.core.AppendDormantBar();
+    s.core.AppendDormantBar();
+    CHECK(s.core.GetDormantBars() == 2, "two dormant");
+    s.core.BeginEditPass();
+    CHECK(s.core.InsertNote(0, 4, 0, 63, 5 * kUnitsPerBar + 10, 100000, 0), "note in the 6th bar");
+    CHECK(s.core.GetLength() == 6 * kUnitsPerBar && s.core.GetDormantBars() == 0,
+          "both bars woke (len %d)", s.core.GetLength());
+    s.core.Undo();
+    CHECK(s.core.GetLength() == 4 * kUnitsPerBar && s.core.GetDormantBars() == 2,
+          "undo closes both again (len %d, dormant %d)", s.core.GetLength(), s.core.GetDormantBars());
+}
+
+static void test_start_at()
+{
+    printf("-- StartAt: start a loop partway through, or with its downbeat delayed\n");
+    Sim s;
+    one_bar_loop(s); // key 1 on the downbeat; 1 bar = 2000 ms; pass 2 from t=2000
+    s.run_to(3000);
+    s.core.Stop();
+    s.run_to(3100);
+    // two beats in: the downbeat comes two beats (1000 ms) from now
+    s.core.StartAt(2 * kUnitsPerBeat);
+    CHECK(s.core.IsRunning() && s.core.GetPosition() == 2 * kUnitsPerBeat, "running at beat 3, pos %d",
+          s.core.GetPosition());
+    s.run_to(4200);
+    CHECK(s.ons_between(3100, 4090, 1).empty(), "nothing before the downbeat");
+    CHECK(s.ons_between(4095, 4105, 1).size() == 1, "downbeat 1000 ms after starting at beat 3");
+    // a position past the end wraps
+    s.core.Stop();
+    s.core.StartAt(kUnitsPerBar + kUnitsPerBeat);
+    CHECK(s.core.GetPosition() == kUnitsPerBeat, "wrapped to beat 2, pos %d", s.core.GetPosition());
+    // a negative position delays the downbeat, as Start does
+    s.core.Stop();
+    s.run_to(5000);
+    s.core.StartAt(-kUnitsPerBeat); // downbeat one beat (500 ms) from now
+    s.run_to(5600);
+    CHECK(s.ons_between(5495, 5505, 1).size() == 1, "downbeat one beat later");
+    // starting exactly on a note plays it
+    s.core.Stop();
+    s.run_to(6000);
+    s.core.StartAt(0);
+    s.step();
+    CHECK(s.ons_between(6000, 6002, 1).size() == 1, "note on the start point plays");
+}
+
 int main()
 {
     test_live_snap();
@@ -960,6 +1062,9 @@ int main()
     test_noteoff_return_values();
     test_step_insert_erase_undo();
     test_step_view_creates_a_loop();
+    test_dormant_bars();
+    test_ensure_loop_bars();
+    test_start_at();
     printf(failures ? "\n%d FAILURE(S)\n" : "\nall tests passed\n", failures);
     return failures ? 1 : 0;
 }
