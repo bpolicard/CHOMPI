@@ -421,11 +421,12 @@ namespace chompi
                 SetSmtLedFloat(7, 0.f, 0.f, 0.f);
             }
 
-            // LOOP SLOTS: the A / B keys. Bright yellow: the slot you're in on this
-            // bank. Dim yellow: a slot that holds a loop. Off: empty. Green flash: saved.
+            // LOOP SLOTS: the A / B keys, for layer 1's bank. Bright yellow: the slot
+            // you're in. Dim yellow: a slot that holds a loop. Off: empty. Green flash:
+            // saved.
             {
                 const size_t eng = fx_->getEngine();
-                const uint8_t bank = engines_[eng]->getVoiceSlot();
+                const uint8_t bank = SlotBank(eng);
                 for (int s = 0; s < 2; s++) {
                     const int led = 5 + s;
                     if (flash_slot_ == s && now - flash_time_ < 1000) {
@@ -929,13 +930,16 @@ namespace chompi
 
                         preset_mode = PresetMode::SAVING;
                         const uint8_t src_bank = engines_[eng]->getVoiceSlot(); // LOOP SLOTS
+                        const bool layer1_in_view = !looper_ || looper_->ViewLayer(eng) == 0;
                         DumpValuePresets(selected_slot);
                         presets_->Save(fx_->getEngine(), selected_slot);
                         engines_[fx_->getEngine()]->saveFileToSlot(static_cast<size_t>(selected_slot));
                         engines_[fx_->getEngine()]->setSample(static_cast<size_t>(selected_slot - 1));
-                        // LOOP SLOTS: the bank's A / B loops go with it
+                        // LOOP SLOTS: the bank's A / B loops go with it. If layer 1 is in
+                        // view, layer 1 now plays the new bank, so the slot you're in
+                        // moves with it.
                         CopyLoopSlots(eng, src_bank, selected_slot);
-                        if (loaded_bank_[eng] == src_bank) {
+                        if (layer1_in_view && loaded_bank_[eng] == src_bank) {
                             loaded_bank_[eng] = selected_slot;
                         }
                     }
@@ -1036,9 +1040,9 @@ namespace chompi
                 break;
             }
 
-            // LOOP SLOTS: A / B. Tap switches to that slot of the bank in view (an
-            // empty one starts as a copy of what's playing); hold for a second saves
-            // the loop into it (see Draw).
+            // LOOP SLOTS: A / B. Tap switches to that slot of layer 1's bank (an empty
+            // one starts as a copy of what's playing); hold for a second saves the
+            // loop into it (see Draw).
             case static_cast<uint16_t>(Hardware::SwId::KEY_21): // A, fall through
             case static_cast<uint16_t>(Hardware::SwId::KEY_22): // B
             {
@@ -1451,6 +1455,10 @@ namespace chompi
 
         // ---------------- LOOP SLOTS ----------------
 
+        /** The bank whose A / B slots the keys act on: the one layer 1 plays, whichever
+         *  layer is in view. */
+        uint8_t SlotBank(size_t eng) { return EngineLayerSlot(eng, 0); }
+
         static void LayerUiToArray(const LayerUi &u, float *v)
         {
             v[0] = u.pitch;
@@ -1502,22 +1510,25 @@ namespace chompi
             engines_[eng]->setSustain(v[10]);
         }
 
-        /** The settings a slot keeps: each layer's values, the layer in view, the other
-         *  layer's bank, the transpose and the effects. (The notes come from the looper.) */
+        /** The settings a slot keeps: each layer's bank and values, the transpose and
+         *  the effects (and, for reference, the layer in view). (The notes come from
+         *  the looper.) */
         void FillSlotSettings(LoopSlot &d)
         {
             const size_t eng = fx_->getEngine();
             const int view = looper_ ? looper_->ViewLayer(eng) : 0;
             StoreLayerUi(eng, view);
             for (int l = 0; l < kNumLayers; l++) {
-                const bool ok = layer_ui_[eng & 1][l].valid && EngineLayerAssigned(engines_, eng, l);
+                const bool assigned = EngineLayerAssigned(engines_, eng, l);
+                const bool ok = assigned && layer_ui_[eng & 1][l].valid;
+                d.bank[l] = assigned ? EngineLayerSlot(eng, l) : 0;
                 d.layer_ok[l] = ok ? 1 : 0;
                 if (ok) {
                     LayerUiToArray(layer_ui_[eng & 1][l], d.layer[l]);
                 }
             }
             d.view_layer = static_cast<uint8_t>(view);
-            d.other_bank = EngineLayerAssigned(engines_, eng, view ^ 1) ? EngineLayerSlot(eng, view ^ 1) : 0;
+            d.v1_other_bank = 0;
             d.transpose = (eng == CHROMATIC && looper_) ? static_cast<int8_t>(looper_->Transpose()) : 0;
             d.fx[0] = enc_values[0][3];
             d.fx[1] = enc_values[1][3];
@@ -1526,21 +1537,25 @@ namespace chompi
             d.fx[4] = final_comp;
         }
 
-        /** Bring back a slot's settings: each layer's bank and values, the layer in
-         *  view, the transpose and the effects. `bank` is the bank the slot belongs to
-         *  (the layer in view plays it). */
-        void ApplySlotSettings(const LoopSlot &t, uint8_t bank)
+        /** Bring back a slot's settings: each layer back on its own bank with its own
+         *  values, the transpose and the effects. The layer in view stays where it is,
+         *  unless the slot doesn't use it (layer 2 on a one-layer loop): then the view
+         *  falls back to layer 1, so the knobs never point at an empty layer. */
+        void ApplySlotSettings(const LoopSlot &t)
         {
             const size_t eng = fx_->getEngine();
-            const int view = t.view_layer & 1;
             for (int l = 0; l < kNumLayers; l++) {
-                const uint8_t b = l == view ? bank : t.other_bank;
-                if (b == 0 || !t.layer_ok[l]) {
+                const uint8_t b = t.bank[l];
+                if (!LoopSlotStore::InRange(b) || !t.layer_ok[l]) {
                     continue;
                 }
                 EngineSetEditLayer(engines_, eng, l);
                 ApplyLayerValues(eng, b, t.layer[l]);
                 ArrayToLayerUi(t.layer[l], layer_ui_[eng & 1][l]);
+            }
+            int view = looper_ ? looper_->ViewLayer(eng) : 0;
+            if (!LoopSlotStore::InRange(t.bank[view]) || !t.layer_ok[view]) {
+                view = 0;
             }
             EngineSetEditLayer(engines_, eng, view);
             if (looper_) {
@@ -1565,12 +1580,12 @@ namespace chompi
             pending_bank_[eng & 1] = 0;
         }
 
-        /** Hold A / B: save the current loop and settings into that slot of the bank in
-         *  view, and flag it for the card. */
+        /** Hold A / B: save the current loop and settings into that slot of layer 1's
+         *  bank, and flag it for the card. */
         void SaveLoopSlot(int s)
         {
             const size_t eng = fx_->getEngine();
-            const uint8_t bank = engines_[eng]->getVoiceSlot();
+            const uint8_t bank = SlotBank(eng);
             if (!looper_ || !LoopSlotStore::InRange(bank)) {
                 return;
             }
@@ -1583,12 +1598,12 @@ namespace chompi
         }
 
         /** Tap A / B: keep the loop you're leaving in its slot (for the session), then
-         *  recall this slot of the bank in view, or, if it's empty, start it as a copy
+         *  recall this slot of layer 1's bank, or, if it's empty, start it as a copy
          *  of what's playing. */
         void SwitchLoopSlot(int s)
         {
             const size_t eng = fx_->getEngine();
-            const uint8_t bank = engines_[eng]->getVoiceSlot();
+            const uint8_t bank = SlotBank(eng);
             if (!looper_ || !LoopSlotStore::InRange(bank)) {
                 return;
             }
@@ -1601,7 +1616,7 @@ namespace chompi
             }
             LoopSlot &t = loop_store.At(eng, bank, s);
             if (t.valid) {
-                ApplySlotSettings(t, bank);
+                ApplySlotSettings(t);
                 looper_->QueueSlotLoad(eng, bank, s);
             }
             else {
@@ -1652,7 +1667,8 @@ namespace chompi
         int8_t   ab_down_;        // A (0) / B (1) held, -1 = neither
         bool     ab_saved_;       // this hold already saved
         uint32_t ab_time_;        // when it went down
-        uint8_t  loaded_bank_[2]; // per engine: bank of the slot the loop came from, 0 = none
+        uint8_t  loaded_bank_[2]; // per engine: layer 1's bank when the loop's slot was
+                                  // last recalled / saved, 0 = none
         uint8_t  loaded_slot_[2]; // per engine: that slot (A / B)
         int8_t   flash_slot_;     // slot whose key flashes green after a save, -1 = none
         uint32_t flash_time_;
