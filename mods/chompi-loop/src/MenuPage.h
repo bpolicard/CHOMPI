@@ -85,6 +85,12 @@ namespace chompi
             flash_slot_ = -1;
             flash_time_ = 0;
 
+            // TEMPO readout
+            tempo_show_ = false;
+            tempo_cycle_start_ = 0;
+            tempo_cycle_len_ = 0;
+            tempo_ndig_ = 0;
+
             fx_->setGranularFeedback(feedback);
 
             InitStatesFromDefault();
@@ -521,6 +527,11 @@ namespace chompi
 
             // LOOPER: quantize grid display (overrides the keys for a moment)
             DrawLooperGrid(looper_);
+
+            // TEMPO: CHOMPI + Play held shows the tempo on the white keys
+            if (tempo_show_) {
+                DrawTempo(now);
+            }
 
             // ========   send the data   =========
             fill_led_data();
@@ -976,9 +987,12 @@ namespace chompi
                 break;
             }
 
+            // TEMPO: CHOMPI + Play held shows the tempo on the white keys (see
+            // DrawTempo). Play still does nothing to the transport in the shift menu.
             case static_cast<uint16_t>(Hardware::SwId::KEY_27): { //Play
+                tempo_show_ = rising;
                 if (rising) {
-                    arpSeq_->incrementPattern();
+                    tempo_cycle_len_ = 0; // start a fresh readout now
                 }
             }
             break;
@@ -1189,7 +1203,8 @@ namespace chompi
             copy_src = kSlotNone;
             preset_mode = PresetMode::NONE;
 
-            ab_down_ = -1; // LOOP SLOTS
+            ab_down_ = -1;       // LOOP SLOTS
+            tempo_show_ = false; // TEMPO
         }
 
         inline void SetSwitchState(bool state) { switch_state = state; }
@@ -1453,6 +1468,71 @@ namespace chompi
             return static_cast<sliceEngine *>(engines_[SLICE])->getLayerSlot(layer);
         }
 
+        // ---------------- TEMPO readout ----------------
+
+        /** Read the tempo, rounded to whole BPM, into the digits to show, in order,
+         *  leaving out a leading zero. The first digit shown flashes once, the second
+         *  twice, the third three times. Also works out how long one pass of the
+         *  readout takes. */
+        void BuildTempoDigits()
+        {
+            const int bpm = (clock_manager_->getTempo() + 1) / 2; // clock units are 2 x BPM
+            const int hundreds = (bpm / 100) % 10;
+            tempo_ndig_ = 0;
+            if (hundreds != 0) {
+                tempo_digit_[tempo_ndig_++] = static_cast<uint8_t>(hundreds);
+            }
+            tempo_digit_[tempo_ndig_++] = static_cast<uint8_t>((bpm / 10) % 10);
+            tempo_digit_[tempo_ndig_++] = static_cast<uint8_t>(bpm % 10);
+            for (int i = 0; i < tempo_ndig_; i++) {
+                tempo_place_[i] = static_cast<uint8_t>(i + 1); // flashes: its position in the number
+            }
+
+            tempo_cycle_len_ = kTempoRestMs;
+            for (int i = 0; i < tempo_ndig_; i++) {
+                tempo_cycle_len_ += tempo_place_[i] * (kTempoOnMs + kTempoOffMs) + kTempoGapMs;
+            }
+        }
+
+        /** The tempo, one digit at a time, in order: the digit's white key (key 10 for
+         *  0) flashes once for the first digit, twice for the second, three times for
+         *  the third; then a pause, and again, re-reading the tempo each pass. The other
+         *  white keys are dark. */
+        void DrawTempo(uint32_t now)
+        {
+            if (tempo_cycle_len_ == 0 || now - tempo_cycle_start_ >= tempo_cycle_len_) {
+                BuildTempoDigits();
+                tempo_cycle_start_ = now;
+            }
+            uint32_t p = now - tempo_cycle_start_;
+            int lit = -1;
+            for (int i = 0; i < tempo_ndig_; i++) {
+                const uint32_t flashes = tempo_place_[i] * (kTempoOnMs + kTempoOffMs);
+                if (p < flashes) {
+                    if (p % (kTempoOnMs + kTempoOffMs) < kTempoOnMs) {
+                        lit = tempo_digit_[i] == 0 ? 10 : tempo_digit_[i];
+                    }
+                    break;
+                }
+                p -= flashes;
+                if (p < kTempoGapMs) {
+                    break;
+                }
+                p -= kTempoGapMs;
+            }
+            for (int key = 1; key <= 15; key++) {
+                SetSmtLedFloat(25 - key, 0.f, 0.f, 0.f); // white key n is LED 25 - n
+            }
+            if (lit > 0) {
+                SetSmtLedFloat(25 - lit, 1.f, 1.f, 1.f);
+            }
+        }
+
+        static constexpr uint32_t kTempoOnMs   = 180;  // a flash
+        static constexpr uint32_t kTempoOffMs  = 180;  // between flashes
+        static constexpr uint32_t kTempoGapMs  = 600;  // between digits
+        static constexpr uint32_t kTempoRestMs = 1200; // before the readout repeats
+
         // ---------------- LOOP SLOTS ----------------
 
         /** The bank whose A / B slots the keys act on: the one layer 1 plays, whichever
@@ -1510,9 +1590,9 @@ namespace chompi
             engines_[eng]->setSustain(v[10]);
         }
 
-        /** The settings a slot keeps: each layer's bank and values, the transpose and
-         *  the effects (and, for reference, the layer in view). (The notes come from
-         *  the looper.) */
+        /** The settings a slot keeps: each layer's bank and values, the transpose, the
+         *  effects and the tempo (and, for reference, the layer in view). (The notes
+         *  come from the looper.) */
         void FillSlotSettings(LoopSlot &d)
         {
             const size_t eng = fx_->getEngine();
@@ -1535,12 +1615,16 @@ namespace chompi
             d.fx[2] = randomness;
             d.fx[3] = feedback;
             d.fx[4] = final_comp;
+            // TEMPO: the tempo running now (internal, or the incoming MIDI clock's)
+            const int tempo = clock_manager_->getTempo();
+            d.tempo_x2 = static_cast<uint16_t>(tempo < 0 ? 0 : (tempo > 65535 ? 65535 : tempo));
         }
 
         /** Bring back a slot's settings: each layer back on its own bank with its own
-         *  values, the transpose and the effects. The layer in view stays where it is,
-         *  unless the slot doesn't use it (layer 2 on a one-layer loop): then the view
-         *  falls back to layer 1, so the knobs never point at an empty layer. */
+         *  values, the transpose, the effects and the tempo. The layer in view stays
+         *  where it is, unless the slot doesn't use it (layer 2 on a one-layer loop):
+         *  then the view falls back to layer 1, so the knobs never point at an empty
+         *  layer. */
         void ApplySlotSettings(const LoopSlot &t)
         {
             const size_t eng = fx_->getEngine();
@@ -1577,6 +1661,15 @@ namespace chompi
             fx_->setGranularAlt(randomness);
             fx_->setGranularFeedback(feedback);
             fx_->setFinalComp(final_comp);
+            // TEMPO: a slot that has one (0 = saved before tempos were) sets the tempo,
+            // on the internal clock only (with MIDI clock the incoming clock decides).
+            // The tempo knob's position follows (TEMPO's 160-480 range).
+            if (t.tempo_x2 != 0 && clock_manager_->getClockMode() == FREE) {
+                int tempo = t.tempo_x2;
+                tempo = tempo < 160 ? 160 : (tempo > 480 ? 480 : tempo);
+                clock_manager_->setTempo(static_cast<size_t>(tempo));
+                enc_values[0][4] = static_cast<float>(tempo - 160) / 320.f;
+            }
             pending_bank_[eng & 1] = 0;
         }
 
@@ -1672,6 +1765,14 @@ namespace chompi
         uint8_t  loaded_slot_[2]; // per engine: that slot (A / B)
         int8_t   flash_slot_;     // slot whose key flashes green after a save, -1 = none
         uint32_t flash_time_;
+
+        // TEMPO readout (CHOMPI + Play held)
+        bool     tempo_show_;
+        uint32_t tempo_cycle_start_; // when this pass of the readout began
+        uint32_t tempo_cycle_len_;   // how long a pass lasts, 0 = start a new one
+        uint8_t  tempo_digit_[3];    // digits to show, in order
+        uint8_t  tempo_place_[3];    // flashes for each: 1 for the first digit, 2, 3
+        int      tempo_ndig_;
 
         NoteLooper *looper_ = nullptr; // LOOPER
         clockManager *clock_manager_;

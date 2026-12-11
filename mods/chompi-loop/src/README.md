@@ -1,10 +1,12 @@
-# CHOMPI LOOP — update 5: black-key navigation, grid colours, Slice slot window
+# CHOMPI LOOP — update 6: two loops, song time, layers, loop slots on the card
 
-A standalone firmware based on TEMPO. TEMPO's latching arpeggiator is replaced by a
-polyphonic, quantized note-event looper that follows the internal clock or MIDI clock.
-The loop records *notes* (which key, when, how long it was held), not audio, so
-samples are retriggered fresh on every pass and tempo changes never alter pitch or
-cut notes short. A step view lets you see and program the loop on the keys.
+A standalone firmware based on TEMPO. TEMPO's arpeggiator is replaced by a polyphonic,
+quantized note-event looper that follows the internal clock or MIDI clock. Each engine
+(Chroma and Slice) has its own loop. A loop records *notes* (which key, when, how long it
+was held), not audio, so samples are retriggered fresh on every pass and tempo changes
+never alter pitch. A step view shows and edits the loop on the keys. Each engine can
+play two sample banks at once (layers), and every bank has two loop slots, A and B,
+saved on the SD card with their sound and tempo.
 
 `chompi-loop` is a placeholder name. Rename the folder and `.bin` to whatever you like.
 
@@ -15,155 +17,234 @@ stock TEMPO from `firmware/chompi-tempo`, copies every file in `mods/chompi-loop
 on top (a file with the same name as a stock file replaces it for the build), runs the
 looper's host tests, builds with GCC 13.3, and offers `CHOMPI_LOOP.bin` for download.
 
-To change the mod, edit or replace files in `mods/chompi-loop/src` and commit;
-a new build starts automatically. Check that the push actually reached GitHub (the
-commit shows on the repo page and an Actions run starts) before testing a new build.
+To change the mod, edit or replace files in `mods/chompi-loop/src` and commit; a new
+build starts automatically. Check that the push actually reached GitHub (the commit
+shows on the repo page and an Actions run starts) before testing a new build.
 
 **Build signature:** for 3 seconds after the boot rainbow, white keys 1–4 light
-**green**. That's update 5. If they don't, the card isn't running this build.
+**orange**. That's update 6. If they don't, the card isn't running this build.
 
 ## SD card
 
 Use your existing TEMPO-style card. Remove the current `.bin` (keep a copy on your
 computer) and add `CHOMPI_LOOP.bin`; only one `.bin` can be on the card. The
-`chromatic`, `slice`, and `buffer` folders, `presets.json`, and `options.json` stay
-as they are. Other folders (like `FRIZZ`) are ignored. To go back, swap the `.bin`.
+`chromatic`, `slice` and `buffer` folders, `presets.json` and `options.json` stay as
+they are. To go back, swap the `.bin`.
 
-On first boot the firmware rewrites `options.json` with four new entries
-(see below). Stock TEMPO ignores them, so the card still works with TEMPO.
+The firmware adds:
 
-## Controls in this build
+- four entries to `options.json` on first boot (see below; stock TEMPO ignores them);
+- a `LOOPS` folder with one small file per saved loop slot (see *Loop slots*).
 
-Mode switch **down** (the CHOMPI key is shift):
+Stock TEMPO ignores both, so the card still works with TEMPO.
+
+## The two engines' loops and song time
+
+Chroma and Slice each have their own loop, with its own length, overdub, undo and
+step-view edits. The CHOMPI / Loop gestures and the step view act on the engine you're
+on; the Loop LED shows that engine's loop.
+
+**Song time** keeps the two loops in a fixed relationship:
+
+- The loop that was playing first is the **reference**: its beat 1 is the top of song
+  time.
+- Start a loop on the other engine while the reference plays, and its first note snaps
+  to the nearest beat of the reference. The point where it came in is remembered as its
+  **offset** inside the reference loop (for example "the top of the reference's bar 2").
+- On **Play**, the reference starts from its top and the other loop comes in at its
+  offset, from its own top. After that both loop freely (lengths that don't divide
+  evenly drift against each other as polyrhythms do), and every restart lines them up
+  the same way again.
+- Clear the reference and the other loop becomes the reference, with no jump in what
+  you hear.
+- With nothing else playing, a first note is beat 1 and realigns the internal clock, as
+  before. Joining a reference loop never moves the clock.
+
+## Controls
+
+Mode switch **down** (the CHOMPI key is shift). "Tap" = released within 0.4 s with no
+other key or knob touched.
 
 | Gesture | Action |
 |---|---|
-| CHOMPI tap, no loop | Arm. Loop LED blinks red. Keys still play normally. |
+| CHOMPI tap, no loop | Arm this engine's loop (Loop LED blinks red). |
 | CHOMPI tap, armed | Disarm. |
-| First note while armed | Loop starts; that note is beat 1. Starts the transport if it was stopped. |
-| CHOMPI tap while recording | Close, rounded to the nearest bar (measured from when you pressed). Notes played before the bar line are still recorded. |
-| CHOMPI tap while playing | Open for overdubbing (Loop LED pink). Tap again to close. Length never changes. |
-| CHOMPI + Loop, tap | Undo the most recent recording pass or step edit (undoing the first take clears). Bars a step edit opened close again. |
-| CHOMPI + Loop, hold 1 s | Clear the loop. |
-| Play (tap) | Start / stop the loop and clock, when you let go of the key. Restarts a loop from the top. Sends MIDI Start/Stop in internal-clock mode (per the existing transport option). |
-| Play + Loop, hold 1 s | Switch between the key view and the **step view** (see below). Either order. Keys held when the second is up pick the note(s) the step view places. |
-| Press + turn Tempo knob | Scroll the quantize grid: 1/4, 1/4T, 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T, off. (Replaces TEMPO's clock division.) |
-| CHOMPI + turn Tempo knob | Hop to the nearest straight / triplet grid just above or below the one you scrolled to, and back. (Replaces TEMPO's arp randomness.) |
-| Pitch knob | Chroma: transposes the keys in fifths and fourths; the loop keeps its pitch. Slice: steps the sample's pitch in fifths and fourths. Pressing the knob still switches its pages. |
-| CHOMPI + Pitch knob | Chroma: steps the sample's pitch in fifths and fourths, so the loop and keys re-pitch together. Slice: the continuous pitch, as in TEMPO. |
-| Slice, key view: leftmost / rightmost black key | Slide the 15 white keys over the 16 slices (see below). |
+| First note while armed | Loop starts; that note is beat 1 (or snaps to the reference's nearest beat). Starts the transport if it was stopped. |
+| CHOMPI tap while recording | Close, rounded to the nearest bar (measured from when you pressed). |
+| CHOMPI tap while playing | Overdub on / off (Loop LED pink). Length never changes. |
+| CHOMPI + Loop, tap | Undo this engine's most recent recording pass or step edit (undoing the first take clears). |
+| CHOMPI + Loop, hold 1 s | Clear this engine's loop. |
+| **Play, tap** | Start / stop both engines (on release). From stopped, song time starts at the reference's top. Sends MIDI Start / Stop in internal-clock mode (per the transport option). |
+| **Play, hold 1 s** | Start / stop **only the engine you're on**. Stopping the last running engine stops the transport. Starting one from silence starts it from its own top, with song time set so the other engine comes in aligned later. |
+| Play + Loop, hold 1 s | Switch between the key view and the **step view** (either order). |
+| **CHOMPI + Play, hold** | **Tempo readout** on the white keys (see below). Doesn't touch the transport. |
+| **CHOMPI + A / B, tap** | Switch to that loop slot of layer 1's bank (see *Loop slots*). |
+| **CHOMPI + A / B, hold 1 s** | Save the loop, its sound and the tempo into that slot, and to the card. |
+| CHOMPI + white key | Pick a sample bank for the layer in view (in the step view, see *Layers*). |
+| Press + turn Tempo | Scroll the quantize grid: 1/4, 1/4T, 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T, off. |
+| CHOMPI + turn Tempo | Hop to the nearest straight / triplet grid just above or below, and back. |
+| Pitch knob | Chroma: transposes the keys in fifths and fourths; the loop keeps its pitch. Slice: steps the sample's pitch. |
+| CHOMPI + Pitch | Chroma: steps the sample's pitch (loop and keys re-pitch together). Slice: continuous pitch. |
+| Slice, key view: leftmost / rightmost black key | Slide the 15 white keys over the 16 slices. |
+| Hold the volume knob | Load meter on the white keys (see below). A quick press-and-release still switches the knob's page. |
 
-A "tap" is a press shorter than 0.4 s with no other key or knob touched; anything else
-is a normal shift function. Play held together with Loop never toggles the transport.
 Mode switch **up**: the CHOMPI key records audio samples exactly as in TEMPO.
+
+### Tempo readout
+
+Hold CHOMPI + Play. The tempo, rounded to whole BPM, is shown one digit at a time, in
+order: the digit's white key lights (key 1 = 1 … key 9 = 9, **key 10 = 0**), and it
+flashes once for the first digit, twice for the second, three times for the third.
+125 BPM: key 1 once, key 2 twice, key 5 three times. 95 BPM: key 9 once, key 5 twice.
+After a pause it repeats while you hold, re-reading the tempo each time, so tap-tempo
+changes show up. TEMPO's clock runs in half-BPM steps, so 97.5 shows as 98.
+
+### LEDs
+
+- **Play:** teal = the engine you're on is playing; dim teal = only the other engine is
+  playing; off = stopped. White / dim white in the step view.
+- **Loop:** this engine's loop. Blinking red = armed, red = recording, pink = overdub,
+  green = playing (dim when this engine is stopped), blinking yellow = note memory full.
+- **Tempo LEDs:** right = the beat, always green, pulsing while the transport runs; left
+  = the quantize grid in its colour, pulsing at its rate. Both dim when stopped.
+- **Shift menu A / B:** bright yellow = the slot you're in on layer 1's bank; dim yellow =
+  a slot that holds a loop; off = empty; green flashes = just saved.
+- **Shift menu white keys:** as in TEMPO, plus a bank waiting to take over a layer
+  (see *Layers*) blinks white.
 
 ### Grid colours
 
-Every quantize grid has a colour. A note keeps the colour of the grid it was played or
-placed on, wherever it appears, so you can see which grid each note belongs to after
-the grid has changed. Red is reserved for the playhead.
+Every quantize grid has a colour; a note keeps the colour of the grid it was played or
+placed on. Red is reserved for the playhead.
 
 | 1/4 | 1/4T | 1/8 | 1/8T | 1/16 | 1/16T | 1/32 | 1/32T | off |
 |---|---|---|---|---|---|---|---|---|
 | green | teal | blue | purple | white | pink | orange | yellow | dim white |
 
-- **Key view:** a key the loop is playing lights in its note's grid colour; a key you
-  play by hand lights white.
-- **Grid display:** for 1.5 s after a grid change, white keys 1–9 show the grids in
-  their colours. Bright = the grid new notes will use; medium = the grid you scrolled
-  to, while you've hopped away from it with CHOMPI + Tempo; dim = the others. While the
-  transport runs, each key pulses at its own subdivision's rate.
-- **Tempo LEDs:** the right LED is the beat: always green, pulsing on every beat while
-  the transport runs. The left LED is the grid: its colour, pulsing at its rate. At 1/4
-  both pulse together and match. Stopped, both glow dim. (The tempo colour gradient is
-  gone.)
+Key view: a key the loop plays lights in its note's grid colour; a key you play lights
+white. For 1.5 s after a grid change, white keys 1–9 show the grids in their colours
+(bright = in use, medium = the scrolled-to grid while hopped away, dim = others).
 
-**Live quantize** (on by default): while the loop is running, a note you play waits for
-the next line of the current grid before it sounds, and is recorded where it sounded.
-A hit even slightly after a line waits for the following one. Notes sound right away
-when a hit lands exactly on a line, when the transport is stopped, when there's no loop
-yet, and when the grid is off.
+## Layers
 
-**Loop LED:** blinking red = armed, red = recording, pink = overdub, green = playing
-(dim when stopped), blinking yellow = note memory full.
-**Play LED:** teal while the transport runs; white in the step view (dim white when
-stopped in the step view).
+Each engine can play **two sample banks at once**. A layer is a bank plus its own sound:
+sample start / end, envelope, pitch, loop / sustain, volume, pan, filter and reducer.
+The two layers share the engine's 8 voices (the oldest note is cut when a ninth starts)
+and the delay / reverb / compressor.
 
-**Chroma key transpose:** in Chroma, the plain pitch knob moves the *keys* instead of
-re-pitching the sample. Each key plays, records and sends over MIDI its own note plus
-the transpose. Steps are fifths and fourths (0, +7, +12, +19, +24 …; 0, −5, −12, −17,
-−24 …), four detents per step, up to four octaves either way. The pitch knob's LED
-shows it: yellow toward red going up, blue toward purple going down. Pressing the knob
-in the shift menu resets it to 0 along with the sample's pitch. Only notes you play or
-place from then on are affected. A looped note lights the key that would play its pitch
-*now*. The transpose is saved with presets (a 12th value in `presets.json`, which stock
-TEMPO ignores) and with the A / B states. `Pitch Quantize In Shift Menu` is still read
-and written but has no effect.
+- One layer is **in view**: the knobs edit it, the keys play it, new notes go to it, and
+  the step view shows its notes.
+- In the **step view**, the **3rd black key from the right** shows layer 1 and the **2nd
+  from the right** layer 2. The layer in view is white; the other is dim white if it has
+  a bank, dark if not. Press a lit one to switch; each layer's knob values come back.
+- **Picking a bank** (CHOMPI + white key):
+  - Key view: replaces the layer in view immediately (its notes switch with it), as in
+    TEMPO.
+  - Step view, layer in view has no notes: replaces it.
+  - Step view, layer 2 is empty: the bank goes to layer 2, which comes into view.
+  - Step view, both layers in use: the bank **waits** (its key blinks in the shift menu)
+    and takes over the layer in view, notes and all, the next time you play or place a
+    note on that engine. Picking the bank the layer already plays cancels it.
+- At power-on each engine has one layer; layer 2 comes into use the first time it gets a
+  bank.
 
-### Slice: 16 slices on 15 keys
+## Loop slots
 
-The sample is cut into 16 slices; the 15 white keys show 15 of them at a time. The
-rightmost black key slides the keyboard one slice right (key 1 plays slice 2, key 15
-plays slice 16); the leftmost slides it back. The black key that still has somewhere to
-go glows dim purple. Key 15 plays one slice only.
+Every sample bank of each engine has two loop slots, **A** and **B** (TEMPO's snapshot
+keys). The A / B keys always refer to the bank **layer 1** plays, whichever layer is in
+view.
 
-A note remembers the slice it played, so moving the window never changes your loop.
-Looped notes light the key that plays their slice at the current window, the way
-Chroma's do with the transpose; a slice no key reaches right now still plays, with no
-LED.
+A slot holds the engine's whole loop (both layers' notes) and the sound it was saved
+with: each layer's bank and knob values, the Chroma transpose, the effects (magic knob,
+magic mix, randomness, feedback, compressor), the tempo, and its offset against the
+reference loop.
 
-### Step view
+- **Tap A or B:** switch to that slot.
+  - The loop you leave is kept in its slot for the session (until power-off) — only a
+    hold writes it to the card.
+  - A slot with a loop is recalled with its sound, both layers' banks and its tempo, and
+    drops in where song time puts it (counting down if its entry hasn't come yet in this
+    reference pass). The layer in view stays where it is, unless the slot doesn't use it,
+    in which case the view moves to layer 1.
+  - An empty slot starts as a **copy of what's playing**, so nothing changes in what you
+    hear; edit from there.
+- **Hold A or B for 1 s:** save the current loop, sound and tempo into that slot, and to
+  the card. Its key flashes green.
+- **Tempo:** recalling a slot sets the tempo it was saved at, on the internal clock only
+  (with MIDI clock the incoming clock decides). Tempo is global, so this also changes the
+  tempo of the other engine's loop. Slots saved before tempos were stored keep the
+  current tempo.
+- **Bank save and copy** (shift menu) carry the source bank's two slots to the
+  destination; **erase** clears them. Copying between Chroma and Slice leaves slots
+  alone (a Chroma loop means nothing to Slice).
+- **On the card:** one file per slot in `LOOPS`, e.g. `LOOPS/C03A.LOP` = Chroma, bank 3,
+  slot A (`S` for Slice). Files are read back at boot, once the samples have loaded, and
+  written / deleted in the background from TEMPO's SD timer. Version-1 files (update 6
+  before the bank fix) are converted at boot and rewritten; slots that had been saved
+  with layer 2 in view stay filed under layer 2's bank (their banks recall correctly).
+  Files that don't match the expected format are skipped, so a format change can't load
+  garbage.
 
-Hold Play + Loop for a second (in either order) to switch the keys from playing notes to
-showing and editing the loop; the same hold switches back. The Play LED turns white.
+## Step view
 
-- **The window.** The 15 white keys are 15 consecutive steps of the current quantize
-  grid (1/16 when the grid is off). A note lights its step in its grid colour, the
-  playhead is red, everything else is dark. Flip the engine and the view flips with it.
-  A bar is always 4/4: 4 steps at 1/4, 16 at 1/16, 24 at 1/16T, 48 at 1/32T.
-- **Moving the window.** The rightmost black key moves forward, the leftmost back. Each
-  shows what a press will do:
-  - **green**: reveal the rest of this bar, only as far as needed (at 1/16, one step;
-    at 1/32, 15 steps then 2);
-  - **purple**: jump to the next / previous bar;
-  - **red** (forward only, at the loop's end): append empty bars, enough to fill the
-    window (4 at 1/4, 3 at 1/4T, 2 at 1/8 and 1/8T, 1 at 1/16 and finer), and show them.
-  - dark: nothing that way.
-- **Dormant bars.** Appended bars are not part of the loop yet: it keeps wrapping at its
-  old length while you look at them. Place a note in one and the loop grows to include
-  it (and any bars before it). Navigate back out of them or leave the step view and
-  unused ones disappear. Undoing the note that grew the loop shrinks it again.
-- **Following the playhead.** When the playhead runs off the window, the window follows
-  it, except for 1.5 s after you've navigated, so you can work on a bar the playhead
-  isn't in.
-- **Programming.** Press a dark white key to place a note at the start of that step,
-  one step long. Press a lit one to erase every note of the current engine that starts
-  in that step. Each press is its own undo layer (CHOMPI + Loop tap takes it back;
-  erased notes come back). Edits work with or without overdub, and with the transport
-  stopped.
-- **Which note.** The keys you're holding when the Play + Loop hold completes are what
-  step presses place: one key for a single note, several for a chord. Keys pressed
-  after Play and Loop are both down don't sound; they only add to the selection. With no
-  key held, each press places a random white key's note. Chroma notes take the
-  transpose at the moment you place them; Slice notes take their slice at the current
-  slot window.
-- **No loop yet.** The first note you place creates a loop long enough to fill the
-  window (as for red, above) and starts it: aligned to the last bar line if the
-  transport was running, or starting that moment if it wasn't.
-- The middle eight black keys do nothing in the step view yet (reserved).
-- MIDI-in notes still play and record normally in the step view. The shift menu works as
-  usual on top of it.
+Hold Play + Loop for a second to switch the keys from playing notes to showing and
+editing the current engine's loop (layer in view); the same hold switches back.
 
-**MIDI:** incoming notes are recorded and live-quantized too. Notes you play are sent to
-MIDI out when they sound, and so is their loop playback; notes that came in over MIDI are
-not echoed back. In external-clock mode, MIDI Start restarts the loop on the first clock
-tick and MIDI Stop pauses it (when the transport-in option allows). The first note's start
-snaps to the nearest beat of the incoming clock.
+- **The window:** the 15 white keys are 15 consecutive steps of the current grid (1/16
+  when the grid is off). Notes light in their grid colour, the playhead is red. A bar is
+  always 4/4: 4 steps at 1/4, 16 at 1/16, 24 at 1/16T, 48 at 1/32T.
+- **Moving:** the rightmost black key moves forward, the leftmost back. Green = reveal
+  the rest of this bar; purple = next / previous bar; red (forward, at the loop's end) =
+  append empty bars to fill the window (4 at 1/4, 3 at 1/4T, 2 at 1/8 and 1/8T, 1 at
+  1/16 and finer); dark = nothing that way.
+- **Dormant bars:** appended bars aren't part of the loop until a note lands in one;
+  then the loop grows to include it. Unused ones disappear when you navigate back out or
+  leave the view; undoing the note that grew the loop shrinks it again.
+- **Following:** when the playhead leaves the window, the window follows it, except for
+  1.5 s after you navigate. The playhead shown is the current engine's own.
+- **Programming:** press a dark white key to place a note at that step (one step long);
+  press a lit one to erase the step's notes (layer in view only). Each press is its own
+  undo layer. The keys held when the view opened are what presses place (a chord if
+  several); with none held, each press places a random white key's note. Chroma notes
+  take the current transpose; Slice notes their slice at the current slot window.
+- **No loop yet:** the first note you place creates a loop long enough to fill the
+  window. If the other engine's reference loop is playing, the new loop joins it on a
+  bar line.
+- Switching engines in the step view shows the other engine's loop (its dormant bars
+  are dropped). The other middle black keys are reserved and do nothing.
 
-**MIDI sync through** (not working on hardware yet): in external-clock mode the incoming
-clock is meant to be passed on to MIDI out when `MIDI Clock Out` is on, and Start / Stop
-when the transport option includes "out". `MIDI Note Out` = `false` sends clock,
-Start / Stop and CCs but no notes.
+## Other behaviour
+
+**Live quantize** (on by default): while a loop runs, a note you play waits for the next
+line of the current grid before it sounds, and is recorded there. Notes sound right away
+on a line, with the transport stopped, with no loop, or with the grid off.
+
+**Note lengths** are kept in real time, exactly as held, at any tempo. This is
+deliberate: a sample is never cut shorter than you played it. A loop played much faster
+gets smoother (notes overlap more); slower, more detached. Note *positions* are in beats,
+so the rhythm always scales with the tempo.
+
+**Chroma key transpose:** the plain pitch knob moves the keys in fifths and fourths
+(0, +7, +12 …; 0, −5, −12 …), four detents a step, up to four octaves. Only notes played
+or placed afterwards are affected. Looped notes light the key that plays their pitch
+now. The pitch knob's LED shows it (yellow→red up, blue→purple down); pressing the knob
+in the shift menu resets it. Saved with presets and loop slots.
+
+**Slice slot window:** the sample is cut into 16 slices; the 15 white keys show 15 of
+them. The end black keys slide the keyboard one slice; the one with somewhere to go
+glows dim purple. A note remembers its slice, so moving the window never changes the
+loop; looped notes light the key that plays their slice now.
+
+**MIDI:** incoming notes are recorded (on the layer in view) and live-quantized.
+Played and looped notes are sent to MIDI out; notes that came in over MIDI aren't
+echoed. In external-clock mode, MIDI Start restarts song time on the first clock tick and
+MIDI Stop pauses (when the transport-in option allows); a new loop's first note snaps to
+the incoming clock's nearest beat.
+
+**Load meter:** hold the volume knob; the white keys show the longest audio block of the
+last second as a bar (one key per 1/15 of the 500 µs budget; keys 1–9 green, 10–12
+yellow, 13–15 red). Measured worst case with both layers on both engines and heavy
+effects: 10–11 keys. Past that the audio still keeps time; key handling slows first.
 
 ### options.json
 
@@ -171,123 +252,122 @@ Start / Stop and CCs but no notes.
 |---|---|---|
 | `Loop Quantize Grid` | grid at power-on, in notes per whole note: 4, 6 (1/4T), 8, 12 (1/8T), 16, 24 (1/16T), 32, 48 (1/32T), or 0 = off | 16 |
 | `Loop Quantize Strength` | 0–100 (%): how far each note start is pulled toward the grid | 100 |
-| `Loop Live Quantize` | `true`: while the loop runs, notes you play wait for the next grid line and are recorded there. `false`: notes sound the moment you play them; your timing is recorded and pulled to the nearest line on playback | `true` |
-| `MIDI Note Out` | `false`: no note on / off on MIDI out (clock, Start / Stop and CCs are unaffected) | `true` |
+| `Loop Live Quantize` | `true`: notes you play wait for the next grid line and are recorded there. `false`: notes sound at once; timing is pulled to the grid on playback | `true` |
+| `MIDI Note Out` | `false`: no note on / off on MIDI out (clock, Start / Stop and CCs unaffected) | `true` |
 
-Note *lengths* are kept exactly as you held them. With live quantize, a note's length
-counts from when it actually sounds. If you stop the transport while a note is waiting
-for its line, it sounds right away if you're still holding the key, and is dropped if
-you've let go.
+TEMPO's `Pitch Quantize In Shift Menu` is still read and written but has no effect.
 
 ## Testing checklist
 
 Send back the memory table (or the first `error:` line) from the "Build the firmware"
-step, and the results of:
+step, and:
 
-- Boot: green keys 1–4 for 3 s after the rainbow.
-- Tempo LEDs: right green on the beat; left in the grid colour, green and in step at 1/4.
-- Key view: record at 1/8T, change to 1/16: those notes still light purple; keys played
-  by hand light white.
-- Step view at 1/16: forward key green → one step; then red → a dormant bar; place a
-  note → the loop is two bars; CHOMPI + Loop tap → one bar again; leave and re-enter →
-  no dormant bars.
-- Step view at 1/4 with no loop: placing a note makes a 4-bar loop. At 1/32 forward is
-  green twice before purple / red.
-- Slice: the slot window slides, its LED follows, recorded notes keep their slices and
-  light the right keys after the window moves.
-- Shift menu: preset save / copy / erase, A / B states, shift + knobs as in TEMPO.
+- Boot: orange keys 1–4 after the rainbow. Saved slots show on their banks' A / B LEDs.
+- Song time: a 1-bar Chroma loop started partway through a 2-bar Slice loop comes back in
+  at the same point after stop / start; its first note landed on a Slice beat.
+- Play hold: stops / starts just the engine you're on; the Play LED goes dim teal for the
+  stopped engine.
+- Layers: a second bank picked in the step view plays alongside the first; knobs follow
+  the layer in view; a third bank waits and then takes over.
+- Slots: empty slot = copy (nothing changes); switching A / B keeps both versions; hold
+  saves (green flash); recall restores banks, sound and tempo; power-cycle and recall.
+- Tempo readout: 125 = key 1 ×1, key 2 ×2, key 5 ×3; 95 = key 9 ×1, key 5 ×2.
+- Old slots (saved before tempos): load and recall without changing the tempo.
+- Everything from update 5: step view, dormant bars, grid colours, Slice window, MIDI,
+  load meter.
 
 ## Known limitations
 
-- MIDI sync through did not work in hardware testing. Parked.
-- Step edits made while overdubbing share an undo layer with the notes you overdub
-  after them, until the next edit.
-- Note lengths are in time, not beats: a placed note is one step long at the tempo when
-  you placed it, and a loop played much faster or slower keeps its notes' lengths in
-  seconds.
+- MIDI sync-through (passing incoming clock / Start / Stop to MIDI out) didn't work in
+  hardware testing. Parked.
+- Step edits made while overdubbing share an undo layer with notes overdubbed after
+  them, until the next edit.
+- A bank waiting to take over a layer is applied by key presses and step placements, not
+  by MIDI-in notes.
+- Each layer's remembered knob values update when you switch layers; after an engine
+  switch the layer in view shows the values TEMPO kept for that engine.
+- Recalling a slot sets the global tempo, which also changes the other engine's loop.
+- Slot files converted from version 1 that were saved with layer 2 in view are filed
+  under layer 2's bank. Re-save them from their layer-1 bank to file them by layer 1.
+- Writing a large slot to the card happens in TEMPO's SD timer and can briefly delay the
+  LEDs.
 - The Loop key alone does nothing yet. The arpeggiator has been removed; in the shift
-  menu the Play and Loop key LEDs (which showed its pattern and rest mode) stay teal.
+  menu the Play and Loop key LEDs stay teal. TEMPO's A / B settings snapshots are
+  replaced by loop slots.
 - Holding the Tempo knob still shows TEMPO's clock-division colours on the tempo LEDs.
-- The middle eight black keys are reserved and do nothing.
-- Bars are 4/4. Loops are capped at 60 bars and 1,024 notes (erased notes count until
-  the loop is cleared). Both engines share one loop: one length, one overdub, one undo.
-- Repeating the same key quickly retriggers its voice; each engine has 8 voices.
-- In internal-clock mode the clock realigns to your first note to within 1/24 beat.
-- Transpose is a single setting for Chroma (not per A / B state while you're in Slice).
+- Bars are 4/4. Each loop is capped at 60 bars and 1,024 notes (erased notes count until
+  the loop is cleared). Each engine has 8 voices shared by its two layers; repeating the
+  same key quickly retriggers its voice.
+- In internal-clock mode the clock realigns to a first note within 1/24 beat.
+- The Chroma transpose is a single setting (not per layer).
 - Rare: if the transpose changes while the same pitch overlaps from two sources, one
   voice can be released early or late.
-- `Loop Live Quantize` and `MIDI Note Out` are set in `options.json` only.
+- `Loop Live Quantize`, `Loop Quantize Strength` and `MIDI Note Out` are set in
+  `options.json` only.
 
 ## Troubleshooting: the unit won't boot (dark panel, Seed's red LED on)
 
 Units ship with the v6.2 bootloader, which doesn't restore the QSPI flash's status
 register at start-up; if that gets corrupted, the unit stops booting with any firmware.
 The open-source **v6.4 (beta)** bootloader does, and fixed this on a unit that failed
-this way. It's installed over the Daisy's micro-USB with the STM32 ROM bootloader
-(hold BOOT, tap RESET), e.g. with the browser tool at
-https://devanlai.github.io/webdfu/dfu-util/: first **upload** a backup from `0x08000000`,
-131,072 bytes, then **download** `chompi_bootloader_v6_4.bin` to `0x08000000`. Build it
-with `.github/workflows/build-chompi-bootloader.yml`. A build on GitHub's Linux runners
-is 119,612 bytes like the release but its md5 differs (file link order); that's
-expected. Don't use flash.daisy.audio's bootloader option: it installs Electrosmith's
-generic bootloader, without CHOMPI's power and LED handling.
+this way. Install it over the Daisy's micro-USB with the STM32 ROM bootloader (hold
+BOOT, tap RESET), e.g. with the browser tool at https://devanlai.github.io/webdfu/dfu-util/:
+first **upload** a backup from `0x08000000`, 131,072 bytes, then **download**
+`chompi_bootloader_v6_4.bin` to `0x08000000`. Build it with
+`.github/workflows/build-chompi-bootloader.yml`; a build on GitHub's Linux runners is
+119,612 bytes like the release but its md5 differs (file link order), which is expected.
+Don't use flash.daisy.audio's bootloader option: it installs Electrosmith's generic
+bootloader, without CHOMPI's power and LED handling.
 
-## Roadmap (agreed design)
+## Roadmap
 
-**Next — loop slots and layers**
-- Each sample bank gets two loop slots, **A** and **B** (TEMPO's snapshot keys).
-  CHOMPI + press A / B recalls that slot's loop with its settings (sample start / end,
-  ADSR, pitch, filter, effects); CHOMPI + hold A / B saves the current loop into it.
-  Slots are saved on the SD card with the bank (28 per engine) and follow the shift
-  menu's bank save / copy / erase.
-- Layers: in the step view, CHOMPI + white key picks a new bank for new notes without
-  changing the samples existing notes play. Up to two layers per engine; black keys
-  2nd and 3rd from the right switch the step view between them. Picking a third bank
-  replaces the layer in view once a sample from it is triggered, and that layer's notes
-  move to the new bank as they are. Key view plays the layer in view.
-- To decide: one loop per engine (independent lengths, overdub and undo) or both
-  engines sharing one, as now.
-
-**Then**
-- Clear gestures (current engine's notes / everything), undo back to an original,
-  effects on the middle black keys, and a guard against the firmware's start-up
-  low-battery hang when charging a flat battery.
-
-**Parked (earlier ideas, not scheduled)**
-- Loop-key lengthen / shorten (partly covered by dormant bars), multiply / divide, copy /
-  paste, quantize strength on the hardware, same-note voice stacking.
+- Clear gestures (this engine's notes / everything), and undo back to an original.
+- Effects on the reserved middle black keys.
+- Optional: recalling a slot without changing the tempo while the other engine plays.
+- A guard against the firmware's start-up low-battery hang when charging a flat battery.
+- Parked: Loop-key lengthen / shorten (partly covered by dormant bars), multiply /
+  divide, copy / paste, quantize strength on the hardware, same-note voice stacking,
+  MIDI sync-through.
 
 ## Developer notes
 
-- `LoopCore.h`: all looper logic, plain C++ with no libDaisy dependencies. Timing is in
-  units of 1/768 beat. It sounds the notes you play ("live notes"), which is what lets
-  live quantize hold a note back until its grid line. Step edits: `EnsureLoop` (seeds a
-  loop of N bars), `BeginEditPass`, `HasNotesIn`, `EraseRange`, `InsertNote`, `StepMask`,
-  `StepGrid`. Dormant bars: `AppendDormantBar`, `TrimDormantBars`, `EditLength`; a note
-  inserted past the end wakes bars through it and credits them to the edit pass
-  (`bar_pass_`), so `Undo` closes them again.
-- `NoteLooper.h`: connects LoopCore to the engines, MIDI, clock, options and the key
-  gestures. Looped notes go to the engines as `Source::SEQUENCER`, live notes as
-  `Source::USER`. Picks each note's engine voice from the key that plays it now (Chroma:
-  pitch − transpose; Slice: slice − slot window), which is what moves the key LEDs, and
-  records each voice's grid (`KeyGrid`) for their colours. Runs the step view: the 15-step
-  window (`view_start_`), navigation (`StepNav`, `UpdateNav`), playhead follow, and edits.
-- `NormalPage.h`: the grid palette (`kGridColor`), step-view and key-view drawing, the
-  tempo LEDs, black-key routing (step-view navigation; Slice slot window in key view),
-  and Slice notes carrying their slice in `nn` (slice + 1).
-- `SliceEngine.h` (forked): the slot window (`setSliceOffset`); a request names its slice
-  in `transpose_nn` when ≥ 1; voices remember their slice; key ids above 31 are accepted
-  when the request names its slice; key 15 no longer alternates.
-- `ArpeggiatorSequencer.h` (stub): TEMPO's arpeggiator removed. The class keeps its
-  interface with every query a compile-time "off", so the compiler deletes the arp paths
-  elsewhere; `isKeyPlaying` still asks the engine, for the key LEDs. Freed about 14 KB.
-- `MenuPage.h`: CHOMPI + Pitch; transpose saved with presets (value 11) and A / B states.
-- `ui.h`: feeds Play to the looper, lets it swallow key presses while Play + Loop are
-  held, and shows the build signature after the rainbow.
-- `OptionsManager.h`, `MidiManager.h`, `clockManager.h`, `PresetManager.h`,
-  `StateSaver.h`, `chompi_main.cpp`: looper options, MIDI routing and sync through, the
-  shared clock timeline, transpose storage, wiring.
-- `tests/test_loopcore.cpp`: 33 tests for LoopCore, run by the cloud build before every
-  firmware build.
+- `LoopCore.h`: all looper logic, plain C++ with no libDaisy dependencies, tested on the
+  host. Units of 1/768 beat. Sounds live notes (so live quantize can hold them), step
+  edits (`EnsureLoop`, `BeginEditPass`, `HasNotesIn`, `EraseRange`, `InsertNote`,
+  `StepGrid`), dormant bars (`AppendDormantBar`, `TrimDormantBars`, `EditLength`), and
+  `StartAt` (start at any position; negative = count down to the downbeat).
+- `NoteLooper.h`: two `LoopCore`s (one per engine) and song time (`song_`, the reference
+  `ref_`, each engine's `offset_`; `TrackLoops` notices loops starting / going away;
+  `StartAtSong` places an engine). Joining a reference sets the core's sync info so its
+  first note snaps to a song-time beat. A note's layer travels in its engine code
+  (`engine | layer << 1`) and, to the engines, in its key id (+ `kLayerKeyOffset`). Slot
+  saves / loads go through the input FIFO (`SaveSlot`, `LoadSlot`). Runs the step view.
+- `LoopSlots.h`: `LoopSlot` (one engine's loop and sound, both banks, tempo) and the SDRAM
+  `loop_store` (2 engines × 15 banks × A / B, about 1.2 MB) with write / erase request
+  masks.
+- `LoopFiles.h`: reads every slot back at boot and writes / deletes flagged slots, one
+  file per call from TEMPO's SD timer, through a small internal-RAM buffer. Version 2;
+  converts version 1.
+- `Layers.h`: the layer constants. `SampleEngine.h` / `SliceEngine.h` (forked): two
+  layers each (`Layer`: sample, settings, mix bus), every setter acts on the edit layer,
+  a voice takes its layer's settings at note start, the second bus runs only once layer 2
+  has a bank. Slice keeps its 16-slice table per layer and the slot window.
+- `NormalPage.h`: grid palette, step-view and key-view drawing, Play / Loop / tempo LEDs,
+  black-key routing (navigation, layer keys, Slice window), pending-bank trigger, build
+  signature.
+- `MenuPage.h`: the shift menu, which is also the `LayerSwitcher` (per-layer knob values,
+  bank picking with the pending rule), loop slots (A / B tap / hold, settings in / out,
+  bank save / copy / erase), and the tempo readout.
+- `ArpeggiatorSequencer.h` (stub): TEMPO's arpeggiator removed; every query is a
+  compile-time "off", so the compiler drops the arp paths. Freed about 14 KB.
+- `chompi_main.cpp`: includes the audio path (engines, effects, clock, `LoopCore`) at the
+  build's `-O3`, then everything else at `-Os` with `#pragma GCC optimize`, which freed
+  about 32 KB. Runs the loop files from the SD timer; load meter.
+- `ui.h`, `MidiManager.h`, `OptionsManager.h`, `clockManager.h`, `PresetManager.h`,
+  `StateSaver.h`: key routing to the looper, MIDI routing, looper options, the shared
+  clock timeline, transpose storage.
+- `tests/test_loopcore.cpp`: 34 host tests for `LoopCore`, run by the cloud build before
+  every firmware build.
 
-**Code space:** 268,684 of 288,768 bytes (`SRAM_EXEC`) after removing the arpeggiator.
+**Code space** at the last measured build: 256,028 of 288,768 bytes (`SRAM_EXEC`),
+about 32 KB free; internal RAM about 23 KB free.
