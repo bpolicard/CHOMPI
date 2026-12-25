@@ -1729,6 +1729,12 @@ namespace chompi
             for (int s = 0; s < 2; s++) {
                 LoopSlot &dst = loop_store.At(eng, to, s);
                 dst = loop_store.At(eng, from, s);
+                // A layer that played the source bank plays the destination in the copy.
+                for (int l = 0; l < kNumLayers; l++) {
+                    if (dst.bank[l] == from) {
+                        dst.bank[l] = static_cast<uint8_t>(to);
+                    }
+                }
                 if (dst.valid) {
                     loop_store.RequestWrite(eng, to, s);
                 }
