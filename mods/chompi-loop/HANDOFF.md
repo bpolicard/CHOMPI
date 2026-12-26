@@ -25,6 +25,8 @@ arpeggiator. Repo `bpolicard/CHOMPI`, branch `main`.
 | Song time, Play hold, A/B slots, card saving | Hardware-tested |
 | Slot bank fix, view stays on recall | Built; hardware result not reported |
 | Tempo in slots, CHOMPI + Play readout | Code sent; build and test not reported |
+| Copied bank's A/B slots recall the new bank (`CopyLoopSlots`) | Merged in PR 1; hardware result not reported. Slots copied by earlier builds keep the old bank until re-saved |
+| Looper tests | One copy, `src/tests/test_loopcore.cpp` (34 tests), run by CI |
 | README for update 6 | Written; confirm it's committed |
 
 Last measured: SRAM_EXEC 256,028 / 288,768 B; SRAM 211,736 / 235,520 B (before the
@@ -35,13 +37,7 @@ interface code moved to `-Os`.
 1. Confirm the latest push built and which commit is on the card. A failed push once
    caused days of debugging stale firmware. Orange keys 1-4 mean update 6, but not
    which update-6 build.
-2. **Fix `CopyLoopSlots` in `MenuPage.h`.** It copies `bank[]` unchanged. After the
-   copy, any `dst.bank[l]` equal to `from` must become `to`. Slots already copied on
-   the card keep the wrong bank until re-saved.
-3. Resolve the duplicate tests: `src/test_loopcore.cpp` and `src/tests/test_loopcore.cpp`.
-   A CI log showed `LOOPER_TEST` using the first. The current version has 34 tests; look
-   for "-- StartAt" in the log to confirm it ran.
-4. Run the README testing checklist.
+2. Run the README testing checklist.
 
 ## Check these (found by reading, not reproduced)
 - Volume: the knob applies its value squared, but preset and slot recall apply it
